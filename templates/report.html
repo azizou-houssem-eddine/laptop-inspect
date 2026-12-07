@@ -771,7 +771,7 @@ input[type="text"], input[type="number"], select, textarea {
     var s = String(status || 'UNAVAILABLE').toUpperCase();
     var cls = 'b-unavail';
     if (s === 'PASS' || s === 'BUY' || s === 'CLEAN' || s === 'OK' || s === 'HEALTHY') cls = 'b-pass';
-    else if (s === 'WARN' || s === 'CAUTION' || s === 'NA') cls = 'b-warn';
+    else if (s === 'WARN' || s === 'CAUTION') cls = 'b-warn';
     else if (s === 'FAIL' || s === 'DO NOT BUY' || s === 'LOCKED') cls = 'b-fail';
     return '<span class="badge ' + cls + '">' + esc(customLabel || s) + '</span>';
   }

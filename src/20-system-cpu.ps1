@@ -8,12 +8,13 @@ function Get-SystemIdentity {
 
     $chassisTypes = @()
     if ($enc -and $enc.ChassisTypes) { $chassisTypes = @($enc.ChassisTypes | ForEach-Object { [int]$_ }) }
-    $laptopCodes = @(8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32)
+    $laptopCodes = @(8, 9, 10, 11, 14, 30, 31, 32)
     $isLaptop = $false
     foreach ($c in $chassisTypes) {
         if ($laptopCodes -contains $c) { $isLaptop = $true; break }
     }
-    if (-not $isLaptop -and $cs -and $cs.PCSystemType -eq 2) { $isLaptop = $true }
+    $hasKnownChassis = (@($chassisTypes | Where-Object { $_ -notin @(1, 2) }).Count -gt 0)
+    if (-not $isLaptop -and -not $hasKnownChassis -and $cs -and $cs.PCSystemType -eq 2) { $isLaptop = $true }
 
     $chassisLabel = if ($isLaptop) { 'Laptop / Portable' } elseif ($chassisTypes.Count -gt 0) { "Chassis ($($chassisTypes -join ','))" } else { 'Unknown' }
 
@@ -105,17 +106,16 @@ function Get-BatteryLiveSample {
     $online = $null
     $voltMv = $null
     try {
-        $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Select-Object -First 1
+        $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName | Select-Object -First 1
         if ($bs) {
             $online = [bool]$bs.PowerOnline
-            if ($bs.Voltage -gt 0) { $voltMv = [int]$bs.Voltage }
+            if ($bs.Voltage -ge 2500 -and $bs.Voltage -le 30000) { $voltMv = [int]$bs.Voltage }
         }
     } catch {}
     if ($null -eq $online) {
-        $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Select-Object -First 1
+        $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID | Select-Object -First 1
         if ($wb) {
-            $online = ($wb.BatteryStatus -eq 2 -or $wb.BatteryStatus -eq 6 -or $wb.BatteryStatus -eq 7 -or $wb.BatteryStatus -eq 8 -or $wb.BatteryStatus -eq 9)
-            if ($wb.DesignVoltage -gt 0) { $voltMv = [int]$wb.DesignVoltage }
+            $online = ($wb.BatteryStatus -in @(2, 3, 6, 7, 8, 9))
         }
     }
     return [PSCustomObject]@{
@@ -270,10 +270,11 @@ function Get-CpuAndThermalTest {
             if ($clockSamples.Count -gt 0) {
                 $avgClockPct = [Math]::Round(($clockSamples | Measure-Object -Average).Average, 1)
             }
-            if ($null -ne $peakTemp -and $peakTemp -ge 92.0) {
+            $stuckStaticSensor = ($null -ne $peakTemp -and $null -ne $idleTemp -and $peakTemp -eq $idleTemp -and $idleTemp -ge 90.0)
+            if ($null -ne $peakTemp -and -not $stuckStaticSensor -and ($peakTemp -ge 98.0 -or ($peakTemp -ge 92.0 -and $null -ne $avgClockPct -and $avgClockPct -lt 85.0))) {
                 $throttlingSuspected = $true
                 $thermalStatus = 'WARN'
-            } elseif ($null -ne $peakTemp) {
+            } elseif ($null -ne $peakTemp -and -not $stuckStaticSensor) {
                 $thermalStatus = 'PASS'
             } else {
                 $thermalStatus = 'UNAVAILABLE'

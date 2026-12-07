@@ -65,7 +65,7 @@ function Get-BuyerVerdict {
         if ($corp.Autopilot -and -not $corp.Autopilot.Assigned) {
             $advisories += $corp.Autopilot.Advisory
         }
-        if ($corp.Activation -and $corp.Activation.LicenseStatus -ne 'Licensed') {
+        if ($corp.Activation -and $corp.Activation.LicenseStatus -notin @('Licensed', 'Unknown', 'UNAVAILABLE')) {
             $score -= 10
             $warnings += ("Windows is not activated ({0})" -f $corp.Activation.LicenseStatus)
             $deductions += '-10: Windows unlicensed'
@@ -94,10 +94,12 @@ function Get-BuyerVerdict {
 
     # 3. GPU Rules
     if ($gpu -and $gpu.HasError) {
-        $errGpus = @($gpu.Gpus | Where-Object { $_.ErrorCode -ne 0 } | ForEach-Object { "$($_.Name) (Code $($_.ErrorCode))" })
-        $score -= 40
-        $criticalFlags += ("GPU hardware/driver error detected: {0}" -f ($errGpus -join ', '))
-        $deductions += '-40: GPU error code'
+        $errGpus = @($gpu.Gpus | Where-Object { $null -ne $_.ErrorCode -and $_.ErrorCode -notin @(0, 14, 22, 45) } | ForEach-Object { "$($_.Name) (Code $($_.ErrorCode))" })
+        if ($errGpus.Count -gt 0) {
+            $score -= 40
+            $criticalFlags += ("GPU hardware/driver error detected: {0}" -f ($errGpus -join ', '))
+            $deductions += '-40: GPU error code'
+        }
     }
 
     # 4. RAM Rules
@@ -122,7 +124,7 @@ function Get-BuyerVerdict {
 
     # 6. Battery & Power Rules
     if ($bat) {
-        $isLap = if ($sys) { [bool]$sys.IsLaptop } else { $true }
+        $isLap = if ($sys) { [bool]$sys.IsLaptop } else { $false }
         if ($bat.BatteryCount -eq 0 -and $isLap) {
             $score -= 30
             $criticalFlags += 'Laptop chassis detected with 0 batteries installed or detected'

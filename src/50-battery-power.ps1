@@ -87,19 +87,19 @@ function Get-BatteryDiagnostics {
     $wmiStatic = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStaticData')
     $wmiFull   = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryFullChargedCapacity')
     $wmiCycles = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryCycleCount')
-    $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus')
-    $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery')
+    $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName)
+    $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID)
 
     # Live state (collected before health resolution to cross-check faulty firmware reporting RemainingCapacity as FullChargeCapacity)
     $wb0 = $win32Bat | Select-Object -First 1
     $ws0 = $wmiStatus | Select-Object -First 1
 
     $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
-    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 3, 6, 7, 8, 9)) } else { $null }
     $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
     $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
-    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
-    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+    $voltageMv = if ($ws0 -and $ws0.Voltage -ge 2500 -and $ws0.Voltage -le 30000) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -ge 2500 -and $wb0.DesignVoltage -le 30000) { [int]$wb0.DesignVoltage } else { $null }
+    $chargeRateMw = if ($ws0 -and $ws0.Charging -and $ws0.ChargeRate -lt 300000) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging -and $ws0.DischargeRate -lt 300000) { -[int]$ws0.DischargeRate } else { 0 }
 
     if ($batteries.Count -eq 0 -and ($wmiStatic.Count -gt 0 -or $win32Bat.Count -gt 0)) {
         $count = [Math]::Max($wmiStatic.Count, $win32Bat.Count)
@@ -168,18 +168,27 @@ function Get-BatteryDiagnostics {
     $voltageDroopPct = 0.0
     if ($LoadSamples -and $LoadSamples.Count -ge 2) {
         $onlineVals = @($LoadSamples | Where-Object { $null -ne $_.PowerOnline } | Select-Object -ExpandProperty PowerOnline)
-        if ($onlineVals.Count -ge 2) {
-            $firstOn = $onlineVals[0]
-            foreach ($ov in $onlineVals) {
-                if ($ov -ne $firstOn) { $acFlickerDetected = $true; break }
-            }
+        $acTransitions = 0
+        for ($i = 1; $i -lt $onlineVals.Count; $i++) {
+            if ($onlineVals[$i] -ne $onlineVals[$i - 1]) { $acTransitions++ }
         }
-        $volts = @($LoadSamples | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -gt 0 } | Select-Object -ExpandProperty VoltageMv)
-        if ($volts.Count -ge 2) {
-            $maxV = ($volts | Measure-Object -Maximum).Maximum
-            $minV = ($volts | Measure-Object -Minimum).Minimum
-            if ($maxV -gt 0) {
-                $voltageDroopPct = [Math]::Round((($maxV - $minV) / [double]$maxV) * 100.0, 1)
+        if ($acTransitions -ge 2) { $acFlickerDetected = $true }
+
+        if ($acTransitions -eq 0) {
+            $volts = @($LoadSamples | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -ge 2500 -and $_.VoltageMv -le 30000 } | Select-Object -ExpandProperty VoltageMv)
+            if ($volts.Count -ge 2) {
+                $runMax = [double]$volts[0]
+                $maxDrop = 0.0
+                for ($i = 1; $i -lt $volts.Count; $i++) {
+                    $curV = [double]$volts[$i]
+                    if ($curV -gt $runMax) {
+                        $runMax = $curV
+                    } elseif ($runMax -gt 0) {
+                        $dPct = [Math]::Round((($runMax - $curV) / $runMax) * 100.0, 1)
+                        if ($dPct -gt $maxDrop) { $maxDrop = $dPct }
+                    }
+                }
+                $voltageDroopPct = $maxDrop
                 if ($voltageDroopPct -gt 12.0) { $voltageDroopDetected = $true }
             }
         }
@@ -284,14 +293,14 @@ public static class LaptopInspectNativePower {
 function Get-BatteryDischargeSample {
     param([double]$ElapsedSec = 0.0)
 
-    $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Select-Object -First 1
-    $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Select-Object -First 1
+    $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID | Select-Object -First 1
+    $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName | Select-Object -First 1
 
     $pct = if ($wb -and $null -ne $wb.EstimatedChargeRemaining) { [int]$wb.EstimatedChargeRemaining } else { $null }
-    $online = if ($bs) { [bool]$bs.PowerOnline } elseif ($wb) { ($wb.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $online = if ($bs) { [bool]$bs.PowerOnline } elseif ($wb) { ($wb.BatteryStatus -in @(2, 3, 6, 7, 8, 9)) } else { $null }
     $remMwh = if ($bs -and $null -ne $bs.RemainingCapacity -and $bs.RemainingCapacity -gt 0) { [int64]$bs.RemainingCapacity } else { $null }
-    $disMw = if ($bs -and $bs.Discharging -and $bs.DischargeRate -gt 0) { [int]$bs.DischargeRate } else { 0 }
-    $voltMv = if ($bs -and $bs.Voltage -gt 0) { [int]$bs.Voltage } elseif ($wb -and $wb.DesignVoltage -gt 0) { [int]$wb.DesignVoltage } else { $null }
+    $disMw = if ($bs -and $bs.Discharging -and $bs.DischargeRate -gt 0 -and $bs.DischargeRate -lt 300000) { [int]$bs.DischargeRate } else { 0 }
+    $voltMv = if ($bs -and $bs.Voltage -ge 2500 -and $bs.Voltage -le 30000) { [int]$bs.Voltage } else { $null }
 
     $tempC = $null
     if (Get-Command -Name 'Get-CpuTempCelsius' -ErrorAction SilentlyContinue) {
@@ -357,7 +366,7 @@ function Measure-BatteryDrainSummary {
     $endMwh   = $last.RemainingMWh
     $usedMwh  = if ($null -ne $startMwh -and $null -ne $endMwh) { [Math]::Max(0, [int64]$startMwh - [int64]$endMwh) } else { 0 }
 
-    $posRates = @($arr | Where-Object { $null -ne $_.DischargeMw -and $_.DischargeMw -gt 0 } | Select-Object -ExpandProperty DischargeMw)
+    $posRates = @($arr | Where-Object { $null -ne $_.DischargeMw -and $_.DischargeMw -gt 0 -and $_.DischargeMw -lt 300000 } | Select-Object -ExpandProperty DischargeMw)
     $avgWatts = $null
     $peakWatts = $null
     if ($posRates.Count -gt 0) {
@@ -370,13 +379,22 @@ function Measure-BatteryDrainSummary {
         $peakWatts = $avgWatts
     }
 
-    $volts = @($arr | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -gt 0 } | Select-Object -ExpandProperty VoltageMv)
+    $validVoltSamples = @($arr | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -ge 2500 -and $_.VoltageMv -le 30000 })
     $startVolt = $first.VoltageMv
-    $minVolt = if ($volts.Count -gt 0) { ($volts | Measure-Object -Minimum).Minimum } else { $null }
-    $maxVolt = if ($volts.Count -gt 0) { ($volts | Measure-Object -Maximum).Maximum } else { $null }
+    $minVolt = if ($validVoltSamples.Count -gt 0) { ($validVoltSamples | Select-Object -ExpandProperty VoltageMv | Measure-Object -Minimum).Minimum } else { $null }
     $sagPct = 0.0
-    if ($null -ne $maxVolt -and $null -ne $minVolt -and $maxVolt -gt 0) {
-        $sagPct = [Math]::Round((($maxVolt - $minVolt) / [double]$maxVolt) * 100.0, 1)
+    for ($i = 0; $i -lt $validVoltSamples.Count; $i++) {
+        $vHi = [double]$validVoltSamples[$i].VoltageMv
+        $tHi = [double]$validVoltSamples[$i].ElapsedSec
+        for ($j = $i + 1; $j -lt $validVoltSamples.Count; $j++) {
+            $dtV = [double]$validVoltSamples[$j].ElapsedSec - $tHi
+            if ($dtV -gt 60.0) { break }
+            $vLo = [double]$validVoltSamples[$j].VoltageMv
+            if ($vHi -gt 0 -and $vLo -lt $vHi) {
+                $dropPctV = [Math]::Round((($vHi - $vLo) / $vHi) * 100.0, 1)
+                if ($dropPctV -gt $sagPct) { $sagPct = $dropPctV }
+            }
+        }
     }
 
     $suddenDrop = $false
@@ -398,7 +416,7 @@ function Measure-BatteryDrainSummary {
     $estFullMin = $null
     if ($TotalCapacityMWh -gt 0 -and $null -ne $avgWatts -and $avgWatts -gt 0.5) {
         $estFullMin = [int][Math]::Round(($TotalCapacityMWh / ($avgWatts * 1000.0)) * 60.0)
-    } elseif ($dropPct -ge 1 -and $elapsedMin -gt 0) {
+    } elseif ($dropPct -ge 3 -and $elapsedMin -ge 5.0) {
         $estFullMin = [int][Math]::Round(($elapsedMin / [double]$dropPct) * 100.0)
     }
 

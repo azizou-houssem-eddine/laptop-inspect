@@ -35,7 +35,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.3.1'
+$script:ToolVersion = '1.3.2'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -1036,7 +1036,7 @@ input[type="text"], input[type="number"], select, textarea {
     var s = String(status || 'UNAVAILABLE').toUpperCase();
     var cls = 'b-unavail';
     if (s === 'PASS' || s === 'BUY' || s === 'CLEAN' || s === 'OK' || s === 'HEALTHY') cls = 'b-pass';
-    else if (s === 'WARN' || s === 'CAUTION' || s === 'NA') cls = 'b-warn';
+    else if (s === 'WARN' || s === 'CAUTION') cls = 'b-warn';
     else if (s === 'FAIL' || s === 'DO NOT BUY' || s === 'LOCKED') cls = 'b-fail';
     return '<span class="badge ' + cls + '">' + esc(customLabel || s) + '</span>';
   }
@@ -2533,21 +2533,33 @@ input[type="text"], input[type="number"], select, textarea {
 # --- END EMBEDDED TEMPLATE ---
 
 # --- BEGIN 10-corporate-lock.ps1 ---
+function Test-IsZeroGuid {
+    param([string]$Value = '')
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return ($Value.Trim() -match '^\{?0{8}-0{4}-0{4}-0{4}-0{12}\}?$')
+}
+
 function Test-IsCorporateMdmEnrollment {
     param(
         [string]$ProviderID = '',
         [string]$DiscoveryUrl = '',
         [string]$UPN = '',
         [string]$AADTenantID = '',
-        $EnrollmentType = $null
+        $EnrollmentType = $null,
+        $EnrollmentState = $null
     )
-    $builtInProviders = @('Local Authority', 'Deploy Authority', 'Cloud Authority', 'WMI_Bridge_SCCM_Server')
-    $hasRemoteEndpoint = (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) -or (-not [string]::IsNullOrWhiteSpace($AADTenantID)) -or (-not [string]::IsNullOrWhiteSpace($UPN))
-    if ($hasRemoteEndpoint) { return $true }
+    if ($null -ne $EnrollmentState -and ([int]$EnrollmentState -notin @(1, 6, 13))) { return $false }
     $pTrim = ([string]$ProviderID).Trim()
+    $consumerAuthorities = @('Local Authority', 'Deploy Authority', 'Cloud Authority')
+    if ($consumerAuthorities -contains $pTrim) { return $false }
+    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -in @(28, 30, 31))) { return $false }
+
+    $cleanAad = if (Test-IsZeroGuid -Value $AADTenantID) { '' } else { $AADTenantID }
+    $hasRemoteEndpoint = (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) -or (-not [string]::IsNullOrWhiteSpace($cleanAad)) -or (-not [string]::IsNullOrWhiteSpace($UPN))
+    if ($hasRemoteEndpoint) { return $true }
     if ([string]::IsNullOrWhiteSpace($pTrim)) { return $false }
-    if ($builtInProviders -contains $pTrim) { return $false }
-    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -in @(12, 28, 30, 31))) { return $false }
+    if ($pTrim -eq 'WMI_Bridge_SCCM_Server') { return $false }
+    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -eq 12)) { return $false }
     return $true
 }
 
@@ -2581,6 +2593,13 @@ function Test-BiosValueEnabled {
     if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
     $v = $ActiveValue.Trim()
     return ($v -imatch '^(Enable|Enabled|Active|Activate|Activated|Permanent|Permanently Enabled|Set|True|Yes)$')
+}
+
+function Test-ComputraceValueActive {
+    param([string]$ActiveValue = '')
+    if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
+    $v = $ActiveValue.Trim()
+    return ($v -imatch '^(Active|Activated|Permanently Activated)$')
 }
 
 function Parse-DsregcmdOutput {
@@ -2659,9 +2678,10 @@ function Get-CorporateLockAudit {
         if (Test-Path -LiteralPath $p) {
             $td = Get-SafeRegValue -Path $p -Name 'CloudAssignedTenantDomain' -Default ''
             $ti = Get-SafeRegValue -Path $p -Name 'CloudAssignedTenantId' -Default ''
-            if ([string]::IsNullOrWhiteSpace($ti)) {
+            if ([string]::IsNullOrWhiteSpace($ti) -or (Test-IsZeroGuid -Value $ti)) {
                 $ti = Get-SafeRegValue -Path $p -Name 'TenantId' -Default ''
             }
+            if (Test-IsZeroGuid -Value $ti) { $ti = '' }
             $fe = Get-SafeRegValue -Path $p -Name 'CloudAssignedForcedEnrollment' -Default $null
             $oc = Get-SafeRegValue -Path $p -Name 'CloudAssignedOobeConfig' -Default $null
             $disabled = Get-SafeRegValue -Path $p -Name 'IsAutoPilotDisabled' -Default $null
@@ -2735,7 +2755,7 @@ function Get-CorporateLockAudit {
             $etype = Get-SafeRegValue -Path $p -Name 'EnrollmentType' -Default $null
             $state = Get-SafeRegValue -Path $p -Name 'EnrollmentState' -Default $null
 
-            if (Test-IsCorporateMdmEnrollment -ProviderID $prov -DiscoveryUrl $disc -UPN $upn -AADTenantID $aad -EnrollmentType $etype) {
+            if (Test-IsCorporateMdmEnrollment -ProviderID $prov -DiscoveryUrl $disc -UPN $upn -AADTenantID $aad -EnrollmentType $etype -EnrollmentState $state) {
                 $mdmEntries += [PSCustomObject]@{
                     EnrollmentId   = $sk.PSChildName
                     ProviderID     = $prov
@@ -2763,7 +2783,7 @@ function Get-CorporateLockAudit {
             Where-Object { $_.Name -notmatch '^(AMD|Intel|Microsoft)\.' } |
             Select-Object -ExpandProperty Name)
     }
-    $mdmDetected = ($mdmEntries.Count -gt 0) -or ($cimMdm.Count -gt 0) -or ($ppkgFiles.Count -gt 0) -or (-not [string]::IsNullOrWhiteSpace($dsregObj.MdmUrl))
+    $mdmDetected = ($mdmEntries.Count -gt 0) -or ($cimMdm.Count -gt 0) -or (-not [string]::IsNullOrWhiteSpace($dsregObj.MdmUrl))
     $mdmStatus = if ($mdmDetected) { 'FAIL' } else { 'PASS' }
 
     # 4. Absolute Persistence / Computrace + Vendor BIOS WMI
@@ -2844,7 +2864,7 @@ function Get-CorporateLockAudit {
             $activeV = Get-HpBiosActiveValue -RawValue $rawV
             if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
                 $biosSettingsSummary += ("{0} = {1}" -f $n, $activeV)
-                if ($n -match 'Absolute|Computrace' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                if ($n -match 'Absolute|Computrace' -and $n -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $activeV)) {
                     $biosComputraceActive = $true
                 }
                 if (-not $hpPwdClassAvailable -and $n -match '^(Setup Password|BIOS Administrator Password|Power-On Password)$' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
@@ -2865,7 +2885,7 @@ function Get-CorporateLockAudit {
                 if ($cs -match 'Computrace|Absolute|Supervisor|Password|SecurityChip') {
                     $parsed = Parse-LenovoBiosSetting -CurrentSetting $cs
                     $biosSettingsSummary += ("{0} = {1}" -f $parsed.Name, $parsed.Value)
-                    if ($parsed.Name -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $parsed.Value)) {
+                    if ($parsed.Name -match 'Computrace|Absolute' -and $parsed.Name -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $parsed.Value)) {
                         $biosComputraceActive = $true
                     }
                 }
@@ -2894,7 +2914,7 @@ function Get-CorporateLockAudit {
                 $cv = ($item.CurrentValue -join ',').Trim()
                 if ($an -match 'Computrace|Absolute|AdminPwd|SysPwd|AdminSetupLockout') {
                     $biosSettingsSummary += ("{0} = {1}" -f $an, $cv)
-                    if ($an -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
+                    if ($an -match 'Computrace|Absolute' -and $an -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $cv)) {
                         $biosComputraceActive = $true
                     }
                     if ($an -match '^(IsAdminPasswordSet|IsSystemPasswordSet|AdminPwd|SysPwd)$' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
@@ -3073,7 +3093,7 @@ function Get-CorporateLockAudit {
         @{ Pattern = '^Pulseway$'; Label = 'Pulseway RMM' },
         @{ Pattern = '^MeshAgent$'; Label = 'MeshCentral Agent' },
         @{ Pattern = '^UEMS|^dcagentservice$'; Label = 'ManageEngine Endpoint Central' },
-        @{ Pattern = '^Sophos'; Label = 'Sophos Endpoint' },
+        @{ Pattern = '^Sophos MCS Agent$|^Sophos MCS Client$'; Label = 'Sophos Central Endpoint' },
         @{ Pattern = '^FrzState2k$'; Label = 'Faronics Deep Freeze' }
     )
     $rmmHits = @()
@@ -3116,10 +3136,12 @@ function Get-CorporateLockAudit {
         }
     }
 
-    $winLicStatus = 'Unknown'
+    $winLicStatus = 'UNAVAILABLE'
     $winLicChannel = 'Unknown'
     $winLicDesc = ''
-    $slp = Invoke-SafeCim -ClassName 'SoftwareLicensingProduct' -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
+    $slps = @(Invoke-SafeCim -ClassName 'SoftwareLicensingProduct' -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL")
+    $slp = $slps | Where-Object { $_.LicenseStatus -eq 1 } | Select-Object -First 1
+    if (-not $slp -and $slps.Count -gt 0) { $slp = $slps | Select-Object -First 1 }
     if ($slp) {
         $winLicDesc = [string]$slp.Description
         $winLicStatus = switch ([int]$slp.LicenseStatus) {
@@ -3137,11 +3159,9 @@ function Get-CorporateLockAudit {
         elseif ($winLicDesc -match 'OEM') { $winLicChannel = 'OEM' }
         elseif ($winLicDesc -match 'RETAIL') { $winLicChannel = 'RETAIL' }
         else { $winLicChannel = $winLicDesc }
-    } else {
-        $winLicStatus = 'Unlicensed'
     }
 
-    $licenseCheckStatus = if ($winLicStatus -ne 'Licensed' -or $winLicChannel -eq 'VOLUME_KMSCLIENT') { 'WARN' } else { 'PASS' }
+    $licenseCheckStatus = if ($winLicStatus -eq 'UNAVAILABLE') { 'UNAVAILABLE' } elseif ($winLicStatus -ne 'Licensed' -or $winLicChannel -eq 'VOLUME_KMSCLIENT') { 'WARN' } else { 'PASS' }
 
     $domainJoinStatus = if ($dsregObj.AzureAdJoined -or $dsregObj.EnterpriseJoined -or $dsregObj.DomainJoined) {
         'FAIL'
@@ -3239,12 +3259,13 @@ function Get-SystemIdentity {
 
     $chassisTypes = @()
     if ($enc -and $enc.ChassisTypes) { $chassisTypes = @($enc.ChassisTypes | ForEach-Object { [int]$_ }) }
-    $laptopCodes = @(8, 9, 10, 11, 12, 14, 18, 21, 30, 31, 32)
+    $laptopCodes = @(8, 9, 10, 11, 14, 30, 31, 32)
     $isLaptop = $false
     foreach ($c in $chassisTypes) {
         if ($laptopCodes -contains $c) { $isLaptop = $true; break }
     }
-    if (-not $isLaptop -and $cs -and $cs.PCSystemType -eq 2) { $isLaptop = $true }
+    $hasKnownChassis = (@($chassisTypes | Where-Object { $_ -notin @(1, 2) }).Count -gt 0)
+    if (-not $isLaptop -and -not $hasKnownChassis -and $cs -and $cs.PCSystemType -eq 2) { $isLaptop = $true }
 
     $chassisLabel = if ($isLaptop) { 'Laptop / Portable' } elseif ($chassisTypes.Count -gt 0) { "Chassis ($($chassisTypes -join ','))" } else { 'Unknown' }
 
@@ -3336,17 +3357,16 @@ function Get-BatteryLiveSample {
     $online = $null
     $voltMv = $null
     try {
-        $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Select-Object -First 1
+        $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName | Select-Object -First 1
         if ($bs) {
             $online = [bool]$bs.PowerOnline
-            if ($bs.Voltage -gt 0) { $voltMv = [int]$bs.Voltage }
+            if ($bs.Voltage -ge 2500 -and $bs.Voltage -le 30000) { $voltMv = [int]$bs.Voltage }
         }
     } catch {}
     if ($null -eq $online) {
-        $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Select-Object -First 1
+        $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID | Select-Object -First 1
         if ($wb) {
-            $online = ($wb.BatteryStatus -eq 2 -or $wb.BatteryStatus -eq 6 -or $wb.BatteryStatus -eq 7 -or $wb.BatteryStatus -eq 8 -or $wb.BatteryStatus -eq 9)
-            if ($wb.DesignVoltage -gt 0) { $voltMv = [int]$wb.DesignVoltage }
+            $online = ($wb.BatteryStatus -in @(2, 3, 6, 7, 8, 9))
         }
     }
     return [PSCustomObject]@{
@@ -3501,10 +3521,11 @@ function Get-CpuAndThermalTest {
             if ($clockSamples.Count -gt 0) {
                 $avgClockPct = [Math]::Round(($clockSamples | Measure-Object -Average).Average, 1)
             }
-            if ($null -ne $peakTemp -and $peakTemp -ge 92.0) {
+            $stuckStaticSensor = ($null -ne $peakTemp -and $null -ne $idleTemp -and $peakTemp -eq $idleTemp -and $idleTemp -ge 90.0)
+            if ($null -ne $peakTemp -and -not $stuckStaticSensor -and ($peakTemp -ge 98.0 -or ($peakTemp -ge 92.0 -and $null -ne $avgClockPct -and $avgClockPct -lt 85.0))) {
                 $throttlingSuspected = $true
                 $thermalStatus = 'WARN'
-            } elseif ($null -ne $peakTemp) {
+            } elseif ($null -ne $peakTemp -and -not $stuckStaticSensor) {
                 $thermalStatus = 'PASS'
             } else {
                 $thermalStatus = 'UNAVAILABLE'
@@ -3627,7 +3648,9 @@ function Get-GpuDiagnostics {
         $vramGB = if ($vramBytes -gt 0) { [Math]::Round($vramBytes / 1GB, 2) } else { 0 }
 
         $errCode = [int]$vc.ConfigManagerErrorCode
-        if ($errCode -ne 0) { $hasError = $true }
+        $pnpId = [string]$vc.PNPDeviceID
+        $isPhysicalPciGpu = ($pnpId -match '^PCI\\')
+        if ($isPhysicalPciGpu -and $errCode -notin @(0, 14, 22, 45)) { $hasError = $true }
 
         $isDiscrete = ($name -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon RX|Radeon Pro|Arc A\d{3}|Arc B\d{3}')
         $drvDate = ''
@@ -3855,6 +3878,7 @@ function Get-StorageDiagnostics {
 
     $disks = @()
     $internalUnhealthy = $false
+    $internalWarning = $false
     $internalErrors = $false
     $highWearDetected = $false
 
@@ -3865,7 +3889,8 @@ function Get-StorageDiagnostics {
             try { $rel = $pd | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
 
             $bus = [string]$pd.BusType
-            $isExternal = ($bus -eq 'USB' -or $bus -eq 'SD')
+            $nonInternalBuses = @('USB', 'SD', 'MMC', '1394', 'File Backed Virtual', 'Virtual', 'Spaces', 'iSCSI')
+            $isExternal = ($nonInternalBuses -contains $bus)
             $health = [string]$pd.HealthStatus
             $wear = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
             $tempC = if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0 -and $rel.Temperature -lt 120) { [int]$rel.Temperature } else { $null }
@@ -3874,7 +3899,8 @@ function Get-StorageDiagnostics {
             $writeErr = if ($rel -and $null -ne $rel.WriteErrorsUncorrected) { [int64]$rel.WriteErrorsUncorrected } else { $null }
 
             if (-not $isExternal) {
-                if ($health -ne 'Healthy') { $internalUnhealthy = $true }
+                if ($health -eq 'Unhealthy') { $internalUnhealthy = $true }
+                elseif ($health -eq 'Warning') { $internalWarning = $true }
                 if (($null -ne $readErr -and $readErr -gt 0) -or ($null -ne $writeErr -and $writeErr -gt 0)) { $internalErrors = $true }
                 if ($null -ne $wear -and $wear -ge 70) { $highWearDetected = $true }
             }
@@ -3899,9 +3925,11 @@ function Get-StorageDiagnostics {
         # Fallback to Win32_DiskDrive
         $wDisks = @(Invoke-SafeCim -ClassName 'Win32_DiskDrive')
         foreach ($wd in $wDisks) {
-            $isExt = ([string]$wd.InterfaceType -eq 'USB')
+            $iface = [string]$wd.InterfaceType
+            $wModel = [string]$wd.Model
+            $isExt = ($iface -in @('USB', '1394') -or $wModel -match 'Virtual|VHD')
             $st = [string]$wd.Status
-            if (-not $isExt -and $st -ne 'OK') { $internalUnhealthy = $true }
+            if (-not $isExt -and $st -in @('Error', 'Degraded', 'Pred Fail', 'NonRecover')) { $internalUnhealthy = $true }
             $disks += [PSCustomObject]@{
                 FriendlyName           = [string]$wd.Model
                 SerialNumber           = ([string]$wd.SerialNumber).Trim()
@@ -4020,7 +4048,7 @@ function Get-StorageDiagnostics {
 
     $storageStatus = if ($internalUnhealthy -or $internalErrors) {
         'FAIL'
-    } elseif ($highWearDetected) {
+    } elseif ($highWearDetected -or $internalWarning) {
         'WARN'
     } elseif ($disks.Count -gt 0) {
         'PASS'
@@ -4137,19 +4165,19 @@ function Get-BatteryDiagnostics {
     $wmiStatic = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStaticData')
     $wmiFull   = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryFullChargedCapacity')
     $wmiCycles = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryCycleCount')
-    $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus')
-    $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery')
+    $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName)
+    $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID)
 
     # Live state (collected before health resolution to cross-check faulty firmware reporting RemainingCapacity as FullChargeCapacity)
     $wb0 = $win32Bat | Select-Object -First 1
     $ws0 = $wmiStatus | Select-Object -First 1
 
     $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
-    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 3, 6, 7, 8, 9)) } else { $null }
     $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
     $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
-    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
-    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+    $voltageMv = if ($ws0 -and $ws0.Voltage -ge 2500 -and $ws0.Voltage -le 30000) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -ge 2500 -and $wb0.DesignVoltage -le 30000) { [int]$wb0.DesignVoltage } else { $null }
+    $chargeRateMw = if ($ws0 -and $ws0.Charging -and $ws0.ChargeRate -lt 300000) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging -and $ws0.DischargeRate -lt 300000) { -[int]$ws0.DischargeRate } else { 0 }
 
     if ($batteries.Count -eq 0 -and ($wmiStatic.Count -gt 0 -or $win32Bat.Count -gt 0)) {
         $count = [Math]::Max($wmiStatic.Count, $win32Bat.Count)
@@ -4218,18 +4246,27 @@ function Get-BatteryDiagnostics {
     $voltageDroopPct = 0.0
     if ($LoadSamples -and $LoadSamples.Count -ge 2) {
         $onlineVals = @($LoadSamples | Where-Object { $null -ne $_.PowerOnline } | Select-Object -ExpandProperty PowerOnline)
-        if ($onlineVals.Count -ge 2) {
-            $firstOn = $onlineVals[0]
-            foreach ($ov in $onlineVals) {
-                if ($ov -ne $firstOn) { $acFlickerDetected = $true; break }
-            }
+        $acTransitions = 0
+        for ($i = 1; $i -lt $onlineVals.Count; $i++) {
+            if ($onlineVals[$i] -ne $onlineVals[$i - 1]) { $acTransitions++ }
         }
-        $volts = @($LoadSamples | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -gt 0 } | Select-Object -ExpandProperty VoltageMv)
-        if ($volts.Count -ge 2) {
-            $maxV = ($volts | Measure-Object -Maximum).Maximum
-            $minV = ($volts | Measure-Object -Minimum).Minimum
-            if ($maxV -gt 0) {
-                $voltageDroopPct = [Math]::Round((($maxV - $minV) / [double]$maxV) * 100.0, 1)
+        if ($acTransitions -ge 2) { $acFlickerDetected = $true }
+
+        if ($acTransitions -eq 0) {
+            $volts = @($LoadSamples | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -ge 2500 -and $_.VoltageMv -le 30000 } | Select-Object -ExpandProperty VoltageMv)
+            if ($volts.Count -ge 2) {
+                $runMax = [double]$volts[0]
+                $maxDrop = 0.0
+                for ($i = 1; $i -lt $volts.Count; $i++) {
+                    $curV = [double]$volts[$i]
+                    if ($curV -gt $runMax) {
+                        $runMax = $curV
+                    } elseif ($runMax -gt 0) {
+                        $dPct = [Math]::Round((($runMax - $curV) / $runMax) * 100.0, 1)
+                        if ($dPct -gt $maxDrop) { $maxDrop = $dPct }
+                    }
+                }
+                $voltageDroopPct = $maxDrop
                 if ($voltageDroopPct -gt 12.0) { $voltageDroopDetected = $true }
             }
         }
@@ -4334,14 +4371,14 @@ public static class LaptopInspectNativePower {
 function Get-BatteryDischargeSample {
     param([double]$ElapsedSec = 0.0)
 
-    $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Select-Object -First 1
-    $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Select-Object -First 1
+    $wb = Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID | Select-Object -First 1
+    $bs = Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName | Select-Object -First 1
 
     $pct = if ($wb -and $null -ne $wb.EstimatedChargeRemaining) { [int]$wb.EstimatedChargeRemaining } else { $null }
-    $online = if ($bs) { [bool]$bs.PowerOnline } elseif ($wb) { ($wb.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $online = if ($bs) { [bool]$bs.PowerOnline } elseif ($wb) { ($wb.BatteryStatus -in @(2, 3, 6, 7, 8, 9)) } else { $null }
     $remMwh = if ($bs -and $null -ne $bs.RemainingCapacity -and $bs.RemainingCapacity -gt 0) { [int64]$bs.RemainingCapacity } else { $null }
-    $disMw = if ($bs -and $bs.Discharging -and $bs.DischargeRate -gt 0) { [int]$bs.DischargeRate } else { 0 }
-    $voltMv = if ($bs -and $bs.Voltage -gt 0) { [int]$bs.Voltage } elseif ($wb -and $wb.DesignVoltage -gt 0) { [int]$wb.DesignVoltage } else { $null }
+    $disMw = if ($bs -and $bs.Discharging -and $bs.DischargeRate -gt 0 -and $bs.DischargeRate -lt 300000) { [int]$bs.DischargeRate } else { 0 }
+    $voltMv = if ($bs -and $bs.Voltage -ge 2500 -and $bs.Voltage -le 30000) { [int]$bs.Voltage } else { $null }
 
     $tempC = $null
     if (Get-Command -Name 'Get-CpuTempCelsius' -ErrorAction SilentlyContinue) {
@@ -4407,7 +4444,7 @@ function Measure-BatteryDrainSummary {
     $endMwh   = $last.RemainingMWh
     $usedMwh  = if ($null -ne $startMwh -and $null -ne $endMwh) { [Math]::Max(0, [int64]$startMwh - [int64]$endMwh) } else { 0 }
 
-    $posRates = @($arr | Where-Object { $null -ne $_.DischargeMw -and $_.DischargeMw -gt 0 } | Select-Object -ExpandProperty DischargeMw)
+    $posRates = @($arr | Where-Object { $null -ne $_.DischargeMw -and $_.DischargeMw -gt 0 -and $_.DischargeMw -lt 300000 } | Select-Object -ExpandProperty DischargeMw)
     $avgWatts = $null
     $peakWatts = $null
     if ($posRates.Count -gt 0) {
@@ -4420,13 +4457,22 @@ function Measure-BatteryDrainSummary {
         $peakWatts = $avgWatts
     }
 
-    $volts = @($arr | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -gt 0 } | Select-Object -ExpandProperty VoltageMv)
+    $validVoltSamples = @($arr | Where-Object { $null -ne $_.VoltageMv -and $_.VoltageMv -ge 2500 -and $_.VoltageMv -le 30000 })
     $startVolt = $first.VoltageMv
-    $minVolt = if ($volts.Count -gt 0) { ($volts | Measure-Object -Minimum).Minimum } else { $null }
-    $maxVolt = if ($volts.Count -gt 0) { ($volts | Measure-Object -Maximum).Maximum } else { $null }
+    $minVolt = if ($validVoltSamples.Count -gt 0) { ($validVoltSamples | Select-Object -ExpandProperty VoltageMv | Measure-Object -Minimum).Minimum } else { $null }
     $sagPct = 0.0
-    if ($null -ne $maxVolt -and $null -ne $minVolt -and $maxVolt -gt 0) {
-        $sagPct = [Math]::Round((($maxVolt - $minVolt) / [double]$maxVolt) * 100.0, 1)
+    for ($i = 0; $i -lt $validVoltSamples.Count; $i++) {
+        $vHi = [double]$validVoltSamples[$i].VoltageMv
+        $tHi = [double]$validVoltSamples[$i].ElapsedSec
+        for ($j = $i + 1; $j -lt $validVoltSamples.Count; $j++) {
+            $dtV = [double]$validVoltSamples[$j].ElapsedSec - $tHi
+            if ($dtV -gt 60.0) { break }
+            $vLo = [double]$validVoltSamples[$j].VoltageMv
+            if ($vHi -gt 0 -and $vLo -lt $vHi) {
+                $dropPctV = [Math]::Round((($vHi - $vLo) / $vHi) * 100.0, 1)
+                if ($dropPctV -gt $sagPct) { $sagPct = $dropPctV }
+            }
+        }
     }
 
     $suddenDrop = $false
@@ -4448,7 +4494,7 @@ function Measure-BatteryDrainSummary {
     $estFullMin = $null
     if ($TotalCapacityMWh -gt 0 -and $null -ne $avgWatts -and $avgWatts -gt 0.5) {
         $estFullMin = [int][Math]::Round(($TotalCapacityMWh / ($avgWatts * 1000.0)) * 60.0)
-    } elseif ($dropPct -ge 1 -and $elapsedMin -gt 0) {
+    } elseif ($dropPct -ge 3 -and $elapsedMin -ge 5.0) {
         $estFullMin = [int][Math]::Round(($elapsedMin / [double]$dropPct) * 100.0)
     }
 
@@ -5056,7 +5102,9 @@ function Get-PeripheralsAndNetwork {
         if ($nm -match 'Thunderbolt|USB4|UCSI|UcmUcsi|xHCI|USB 3\.|Realtek USB|Card Reader|SmartCard|SD Host') {
             if ($portsSummary -notcontains $nm) { $portsSummary += $nm }
         }
-        if ($err -ne 0 -and $err -ne 45) {
+        $pnpId = [string]$p.PNPDeviceID
+        $isVirtualPnp = ($pnpId -match '^(SWD|ROOT|PRINTENUM|WSDPRINT|UEFI\\RES_)\\')
+        if ($err -notin @(0, 14, 21, 45, 47, 56) -and -not $isVirtualPnp) {
             $deviceErrors += [PSCustomObject]@{
                 Name        = $nm
                 Class       = $cls
@@ -5625,7 +5673,7 @@ function Get-BuyerVerdict {
         if ($corp.Autopilot -and -not $corp.Autopilot.Assigned) {
             $advisories += $corp.Autopilot.Advisory
         }
-        if ($corp.Activation -and $corp.Activation.LicenseStatus -ne 'Licensed') {
+        if ($corp.Activation -and $corp.Activation.LicenseStatus -notin @('Licensed', 'Unknown', 'UNAVAILABLE')) {
             $score -= 10
             $warnings += ("Windows is not activated ({0})" -f $corp.Activation.LicenseStatus)
             $deductions += '-10: Windows unlicensed'
@@ -5654,10 +5702,12 @@ function Get-BuyerVerdict {
 
     # 3. GPU Rules
     if ($gpu -and $gpu.HasError) {
-        $errGpus = @($gpu.Gpus | Where-Object { $_.ErrorCode -ne 0 } | ForEach-Object { "$($_.Name) (Code $($_.ErrorCode))" })
-        $score -= 40
-        $criticalFlags += ("GPU hardware/driver error detected: {0}" -f ($errGpus -join ', '))
-        $deductions += '-40: GPU error code'
+        $errGpus = @($gpu.Gpus | Where-Object { $null -ne $_.ErrorCode -and $_.ErrorCode -notin @(0, 14, 22, 45) } | ForEach-Object { "$($_.Name) (Code $($_.ErrorCode))" })
+        if ($errGpus.Count -gt 0) {
+            $score -= 40
+            $criticalFlags += ("GPU hardware/driver error detected: {0}" -f ($errGpus -join ', '))
+            $deductions += '-40: GPU error code'
+        }
     }
 
     # 4. RAM Rules
@@ -5682,7 +5732,7 @@ function Get-BuyerVerdict {
 
     # 6. Battery & Power Rules
     if ($bat) {
-        $isLap = if ($sys) { [bool]$sys.IsLaptop } else { $true }
+        $isLap = if ($sys) { [bool]$sys.IsLaptop } else { $false }
         if ($bat.BatteryCount -eq 0 -and $isLap) {
             $score -= 30
             $criticalFlags += 'Laptop chassis detected with 0 batteries installed or detected'

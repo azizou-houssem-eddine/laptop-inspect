@@ -83,7 +83,9 @@ function Get-GpuDiagnostics {
         $vramGB = if ($vramBytes -gt 0) { [Math]::Round($vramBytes / 1GB, 2) } else { 0 }
 
         $errCode = [int]$vc.ConfigManagerErrorCode
-        if ($errCode -ne 0) { $hasError = $true }
+        $pnpId = [string]$vc.PNPDeviceID
+        $isPhysicalPciGpu = ($pnpId -match '^PCI\\')
+        if ($isPhysicalPciGpu -and $errCode -notin @(0, 14, 22, 45)) { $hasError = $true }
 
         $isDiscrete = ($name -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon RX|Radeon Pro|Arc A\d{3}|Arc B\d{3}')
         $drvDate = ''

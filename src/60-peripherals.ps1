@@ -258,7 +258,9 @@ function Get-PeripheralsAndNetwork {
         if ($nm -match 'Thunderbolt|USB4|UCSI|UcmUcsi|xHCI|USB 3\.|Realtek USB|Card Reader|SmartCard|SD Host') {
             if ($portsSummary -notcontains $nm) { $portsSummary += $nm }
         }
-        if ($err -ne 0 -and $err -ne 45) {
+        $pnpId = [string]$p.PNPDeviceID
+        $isVirtualPnp = ($pnpId -match '^(SWD|ROOT|PRINTENUM|WSDPRINT|UEFI\\RES_)\\')
+        if ($err -notin @(0, 14, 21, 45, 47, 56) -and -not $isVirtualPnp) {
             $deviceErrors += [PSCustomObject]@{
                 Name        = $nm
                 Class       = $cls

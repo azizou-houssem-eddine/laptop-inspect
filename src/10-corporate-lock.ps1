@@ -1,18 +1,30 @@
+function Test-IsZeroGuid {
+    param([string]$Value = '')
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    return ($Value.Trim() -match '^\{?0{8}-0{4}-0{4}-0{4}-0{12}\}?$')
+}
+
 function Test-IsCorporateMdmEnrollment {
     param(
         [string]$ProviderID = '',
         [string]$DiscoveryUrl = '',
         [string]$UPN = '',
         [string]$AADTenantID = '',
-        $EnrollmentType = $null
+        $EnrollmentType = $null,
+        $EnrollmentState = $null
     )
-    $builtInProviders = @('Local Authority', 'Deploy Authority', 'Cloud Authority', 'WMI_Bridge_SCCM_Server')
-    $hasRemoteEndpoint = (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) -or (-not [string]::IsNullOrWhiteSpace($AADTenantID)) -or (-not [string]::IsNullOrWhiteSpace($UPN))
-    if ($hasRemoteEndpoint) { return $true }
+    if ($null -ne $EnrollmentState -and ([int]$EnrollmentState -notin @(1, 6, 13))) { return $false }
     $pTrim = ([string]$ProviderID).Trim()
+    $consumerAuthorities = @('Local Authority', 'Deploy Authority', 'Cloud Authority')
+    if ($consumerAuthorities -contains $pTrim) { return $false }
+    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -in @(28, 30, 31))) { return $false }
+
+    $cleanAad = if (Test-IsZeroGuid -Value $AADTenantID) { '' } else { $AADTenantID }
+    $hasRemoteEndpoint = (-not [string]::IsNullOrWhiteSpace($DiscoveryUrl)) -or (-not [string]::IsNullOrWhiteSpace($cleanAad)) -or (-not [string]::IsNullOrWhiteSpace($UPN))
+    if ($hasRemoteEndpoint) { return $true }
     if ([string]::IsNullOrWhiteSpace($pTrim)) { return $false }
-    if ($builtInProviders -contains $pTrim) { return $false }
-    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -in @(12, 28, 30, 31))) { return $false }
+    if ($pTrim -eq 'WMI_Bridge_SCCM_Server') { return $false }
+    if ($null -ne $EnrollmentType -and ([int]$EnrollmentType -eq 12)) { return $false }
     return $true
 }
 
@@ -46,6 +58,13 @@ function Test-BiosValueEnabled {
     if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
     $v = $ActiveValue.Trim()
     return ($v -imatch '^(Enable|Enabled|Active|Activate|Activated|Permanent|Permanently Enabled|Set|True|Yes)$')
+}
+
+function Test-ComputraceValueActive {
+    param([string]$ActiveValue = '')
+    if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
+    $v = $ActiveValue.Trim()
+    return ($v -imatch '^(Active|Activated|Permanently Activated)$')
 }
 
 function Parse-DsregcmdOutput {
@@ -124,9 +143,10 @@ function Get-CorporateLockAudit {
         if (Test-Path -LiteralPath $p) {
             $td = Get-SafeRegValue -Path $p -Name 'CloudAssignedTenantDomain' -Default ''
             $ti = Get-SafeRegValue -Path $p -Name 'CloudAssignedTenantId' -Default ''
-            if ([string]::IsNullOrWhiteSpace($ti)) {
+            if ([string]::IsNullOrWhiteSpace($ti) -or (Test-IsZeroGuid -Value $ti)) {
                 $ti = Get-SafeRegValue -Path $p -Name 'TenantId' -Default ''
             }
+            if (Test-IsZeroGuid -Value $ti) { $ti = '' }
             $fe = Get-SafeRegValue -Path $p -Name 'CloudAssignedForcedEnrollment' -Default $null
             $oc = Get-SafeRegValue -Path $p -Name 'CloudAssignedOobeConfig' -Default $null
             $disabled = Get-SafeRegValue -Path $p -Name 'IsAutoPilotDisabled' -Default $null
@@ -200,7 +220,7 @@ function Get-CorporateLockAudit {
             $etype = Get-SafeRegValue -Path $p -Name 'EnrollmentType' -Default $null
             $state = Get-SafeRegValue -Path $p -Name 'EnrollmentState' -Default $null
 
-            if (Test-IsCorporateMdmEnrollment -ProviderID $prov -DiscoveryUrl $disc -UPN $upn -AADTenantID $aad -EnrollmentType $etype) {
+            if (Test-IsCorporateMdmEnrollment -ProviderID $prov -DiscoveryUrl $disc -UPN $upn -AADTenantID $aad -EnrollmentType $etype -EnrollmentState $state) {
                 $mdmEntries += [PSCustomObject]@{
                     EnrollmentId   = $sk.PSChildName
                     ProviderID     = $prov
@@ -228,7 +248,7 @@ function Get-CorporateLockAudit {
             Where-Object { $_.Name -notmatch '^(AMD|Intel|Microsoft)\.' } |
             Select-Object -ExpandProperty Name)
     }
-    $mdmDetected = ($mdmEntries.Count -gt 0) -or ($cimMdm.Count -gt 0) -or ($ppkgFiles.Count -gt 0) -or (-not [string]::IsNullOrWhiteSpace($dsregObj.MdmUrl))
+    $mdmDetected = ($mdmEntries.Count -gt 0) -or ($cimMdm.Count -gt 0) -or (-not [string]::IsNullOrWhiteSpace($dsregObj.MdmUrl))
     $mdmStatus = if ($mdmDetected) { 'FAIL' } else { 'PASS' }
 
     # 4. Absolute Persistence / Computrace + Vendor BIOS WMI
@@ -309,7 +329,7 @@ function Get-CorporateLockAudit {
             $activeV = Get-HpBiosActiveValue -RawValue $rawV
             if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
                 $biosSettingsSummary += ("{0} = {1}" -f $n, $activeV)
-                if ($n -match 'Absolute|Computrace' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                if ($n -match 'Absolute|Computrace' -and $n -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $activeV)) {
                     $biosComputraceActive = $true
                 }
                 if (-not $hpPwdClassAvailable -and $n -match '^(Setup Password|BIOS Administrator Password|Power-On Password)$' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
@@ -330,7 +350,7 @@ function Get-CorporateLockAudit {
                 if ($cs -match 'Computrace|Absolute|Supervisor|Password|SecurityChip') {
                     $parsed = Parse-LenovoBiosSetting -CurrentSetting $cs
                     $biosSettingsSummary += ("{0} = {1}" -f $parsed.Name, $parsed.Value)
-                    if ($parsed.Name -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $parsed.Value)) {
+                    if ($parsed.Name -match 'Computrace|Absolute' -and $parsed.Name -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $parsed.Value)) {
                         $biosComputraceActive = $true
                     }
                 }
@@ -359,7 +379,7 @@ function Get-CorporateLockAudit {
                 $cv = ($item.CurrentValue -join ',').Trim()
                 if ($an -match 'Computrace|Absolute|AdminPwd|SysPwd|AdminSetupLockout') {
                     $biosSettingsSummary += ("{0} = {1}" -f $an, $cv)
-                    if ($an -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
+                    if ($an -match 'Computrace|Absolute' -and $an -notmatch 'Disable' -and (Test-ComputraceValueActive -ActiveValue $cv)) {
                         $biosComputraceActive = $true
                     }
                     if ($an -match '^(IsAdminPasswordSet|IsSystemPasswordSet|AdminPwd|SysPwd)$' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
@@ -538,7 +558,7 @@ function Get-CorporateLockAudit {
         @{ Pattern = '^Pulseway$'; Label = 'Pulseway RMM' },
         @{ Pattern = '^MeshAgent$'; Label = 'MeshCentral Agent' },
         @{ Pattern = '^UEMS|^dcagentservice$'; Label = 'ManageEngine Endpoint Central' },
-        @{ Pattern = '^Sophos'; Label = 'Sophos Endpoint' },
+        @{ Pattern = '^Sophos MCS Agent$|^Sophos MCS Client$'; Label = 'Sophos Central Endpoint' },
         @{ Pattern = '^FrzState2k$'; Label = 'Faronics Deep Freeze' }
     )
     $rmmHits = @()
@@ -581,10 +601,12 @@ function Get-CorporateLockAudit {
         }
     }
 
-    $winLicStatus = 'Unknown'
+    $winLicStatus = 'UNAVAILABLE'
     $winLicChannel = 'Unknown'
     $winLicDesc = ''
-    $slp = Invoke-SafeCim -ClassName 'SoftwareLicensingProduct' -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
+    $slps = @(Invoke-SafeCim -ClassName 'SoftwareLicensingProduct' -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL")
+    $slp = $slps | Where-Object { $_.LicenseStatus -eq 1 } | Select-Object -First 1
+    if (-not $slp -and $slps.Count -gt 0) { $slp = $slps | Select-Object -First 1 }
     if ($slp) {
         $winLicDesc = [string]$slp.Description
         $winLicStatus = switch ([int]$slp.LicenseStatus) {
@@ -602,11 +624,9 @@ function Get-CorporateLockAudit {
         elseif ($winLicDesc -match 'OEM') { $winLicChannel = 'OEM' }
         elseif ($winLicDesc -match 'RETAIL') { $winLicChannel = 'RETAIL' }
         else { $winLicChannel = $winLicDesc }
-    } else {
-        $winLicStatus = 'Unlicensed'
     }
 
-    $licenseCheckStatus = if ($winLicStatus -ne 'Licensed' -or $winLicChannel -eq 'VOLUME_KMSCLIENT') { 'WARN' } else { 'PASS' }
+    $licenseCheckStatus = if ($winLicStatus -eq 'UNAVAILABLE') { 'UNAVAILABLE' } elseif ($winLicStatus -ne 'Licensed' -or $winLicChannel -eq 'VOLUME_KMSCLIENT') { 'WARN' } else { 'PASS' }
 
     $domainJoinStatus = if ($dsregObj.AzureAdJoined -or $dsregObj.EnterpriseJoined -or $dsregObj.DomainJoined) {
         'FAIL'

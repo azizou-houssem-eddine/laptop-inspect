@@ -165,6 +165,7 @@ function Get-StorageDiagnostics {
 
     $disks = @()
     $internalUnhealthy = $false
+    $internalWarning = $false
     $internalErrors = $false
     $highWearDetected = $false
 
@@ -175,7 +176,8 @@ function Get-StorageDiagnostics {
             try { $rel = $pd | Get-StorageReliabilityCounter -ErrorAction Stop } catch {}
 
             $bus = [string]$pd.BusType
-            $isExternal = ($bus -eq 'USB' -or $bus -eq 'SD')
+            $nonInternalBuses = @('USB', 'SD', 'MMC', '1394', 'File Backed Virtual', 'Virtual', 'Spaces', 'iSCSI')
+            $isExternal = ($nonInternalBuses -contains $bus)
             $health = [string]$pd.HealthStatus
             $wear = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
             $tempC = if ($rel -and $null -ne $rel.Temperature -and $rel.Temperature -gt 0 -and $rel.Temperature -lt 120) { [int]$rel.Temperature } else { $null }
@@ -184,7 +186,8 @@ function Get-StorageDiagnostics {
             $writeErr = if ($rel -and $null -ne $rel.WriteErrorsUncorrected) { [int64]$rel.WriteErrorsUncorrected } else { $null }
 
             if (-not $isExternal) {
-                if ($health -ne 'Healthy') { $internalUnhealthy = $true }
+                if ($health -eq 'Unhealthy') { $internalUnhealthy = $true }
+                elseif ($health -eq 'Warning') { $internalWarning = $true }
                 if (($null -ne $readErr -and $readErr -gt 0) -or ($null -ne $writeErr -and $writeErr -gt 0)) { $internalErrors = $true }
                 if ($null -ne $wear -and $wear -ge 70) { $highWearDetected = $true }
             }
@@ -209,9 +212,11 @@ function Get-StorageDiagnostics {
         # Fallback to Win32_DiskDrive
         $wDisks = @(Invoke-SafeCim -ClassName 'Win32_DiskDrive')
         foreach ($wd in $wDisks) {
-            $isExt = ([string]$wd.InterfaceType -eq 'USB')
+            $iface = [string]$wd.InterfaceType
+            $wModel = [string]$wd.Model
+            $isExt = ($iface -in @('USB', '1394') -or $wModel -match 'Virtual|VHD')
             $st = [string]$wd.Status
-            if (-not $isExt -and $st -ne 'OK') { $internalUnhealthy = $true }
+            if (-not $isExt -and $st -in @('Error', 'Degraded', 'Pred Fail', 'NonRecover')) { $internalUnhealthy = $true }
             $disks += [PSCustomObject]@{
                 FriendlyName           = [string]$wd.Model
                 SerialNumber           = ([string]$wd.SerialNumber).Trim()
@@ -330,7 +335,7 @@ function Get-StorageDiagnostics {
 
     $storageStatus = if ($internalUnhealthy -or $internalErrors) {
         'FAIL'
-    } elseif ($highWearDetected) {
+    } elseif ($highWearDetected -or $internalWarning) {
         'WARN'
     } elseif ($disks.Count -gt 0) {
         'PASS'

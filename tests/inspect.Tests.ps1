@@ -557,6 +557,64 @@ try {
                 [GC]::Collect()
             }
         }
+
+        It 'Does not false-warn on normal gradual 2-hour Li-ion open-circuit voltage decline or 1% short tick' {
+            $samples = @(
+                [PSCustomObject]@{ ElapsedSec = 0;    ChargePct = 100; RemainingMWh = 50000; DischargeMw = 15000; VoltageMv = 12600 },
+                [PSCustomObject]@{ ElapsedSec = 3600; ChargePct = 55;  RemainingMWh = 27500; DischargeMw = 15000; VoltageMv = 11400 },
+                [PSCustomObject]@{ ElapsedSec = 7200; ChargePct = 10;  RemainingMWh = 5000;  DischargeMw = 15000; VoltageMv = 10200 }
+            )
+            $sum = Measure-BatteryDrainSummary -Samples $samples -TotalCapacityMWh 50000 -LoadMode 'everyday'
+            $sum.Status | Should Be 'PASS'
+            ($sum.VoltageSagPct -le 15.0) | Should Be $true
+
+            $shortTick = @(
+                [PSCustomObject]@{ ElapsedSec = 0;  ChargePct = 80; RemainingMWh = $null; DischargeMw = 0; VoltageMv = 11500 },
+                [PSCustomObject]@{ ElapsedSec = 30; ChargePct = 79; RemainingMWh = $null; DischargeMw = 0; VoltageMv = 11480 }
+            )
+            $sumShort = Measure-BatteryDrainSummary -Samples $shortTick -LoadMode 'everyday'
+            $sumShort.EstimatedRuntimeFrom100Minutes | Should Be $null
+            $sumShort.Status | Should Be 'PASS'
+        }
+    }
+
+    Describe 'Repo-Wide False-Positive Guards (v1.3.2)' {
+        It 'Ignores consumer MSA/Hello MDM keys, stale EnrollmentState, and all-zero GUIDs' {
+            Test-IsZeroGuid -Value '00000000-0000-0000-0000-000000000000' | Should Be $true
+            Test-IsZeroGuid -Value '11111111-2222-3333-4444-555555555555' | Should Be $false
+            Test-IsCorporateMdmEnrollment -ProviderID 'Cloud Authority' -UPN 'user@outlook.com' -EnrollmentType 31 -EnrollmentState 1 | Should Be $false
+            Test-IsCorporateMdmEnrollment -ProviderID 'MS DM Server' -DiscoveryUrl 'https://mdm.corp.com' -EnrollmentType 6 -EnrollmentState 0 | Should Be $false
+            Test-IsCorporateMdmEnrollment -ProviderID 'WMI_Bridge_SCCM_Server' -AADTenantID '00000000-0000-0000-0000-000000000000' -EnrollmentState 1 | Should Be $false
+            Test-IsCorporateMdmEnrollment -ProviderID 'MS DM Server' -DiscoveryUrl 'https://mdm.corp.com' -EnrollmentType 6 -EnrollmentState 1 | Should Be $true
+        }
+
+        It 'Does not flag factory-default Computrace Enable as active' {
+            Test-ComputraceValueActive -ActiveValue 'Enable' | Should Be $false
+            Test-ComputraceValueActive -ActiveValue 'Enabled' | Should Be $false
+            Test-ComputraceValueActive -ActiveValue 'Inactive' | Should Be $false
+            Test-ComputraceValueActive -ActiveValue 'Active' | Should Be $true
+            Test-ComputraceValueActive -ActiveValue 'Activated' | Should Be $true
+        }
+
+        It 'Does not penalize Code 22 disabled GPUs, UNAVAILABLE activation, or null System with 0 batteries' {
+            $d = [PSCustomObject]@{
+                System        = $null
+                CorporateLock = [PSCustomObject]@{
+                    ConfirmedCorporateLock = $false
+                    IsAdminSession         = $true
+                    Activation             = [PSCustomObject]@{ LicenseStatus = 'UNAVAILABLE'; Channel = 'Unknown' }
+                }
+                Cpu           = $null
+                Gpu           = [PSCustomObject]@{ HasError = $true; Gpus = @([PSCustomObject]@{ Name = 'Intel UHD'; ErrorCode = 22 }) }
+                Ram           = $null
+                Storage       = $null
+                Battery       = [PSCustomObject]@{ BatteryCount = 0 }
+                Peripherals   = $null
+            }
+            $v = Get-BuyerVerdict -ReportData $d
+            $v.Verdict | Should Be 'BUY'
+            $v.Score | Should Be 100
+        }
     }
 } finally {
     Remove-Item Env:\LAPTOP_INSPECT_IMPORT_ONLY -ErrorAction SilentlyContinue

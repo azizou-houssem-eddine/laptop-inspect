@@ -47,7 +47,7 @@ Running `irm is.gd/lapcheck | iex` in an interactive PowerShell window launches 
 
 ### Offline USB Usage
 
-1. Download `LaptopInspect-v1.3.1.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
+1. Download `LaptopInspect-v1.3.2.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
 2. Extract to a USB flash drive.
 3. Double-click `RUN.bat` (auto-requests Admin elevation) or run `.\inspect.ps1` in PowerShell.
 
