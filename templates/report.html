@@ -946,15 +946,19 @@ input[type="text"], input[type="number"], select, textarea {
       kvRow('OS / Uptime', esc((sys.OsCaption || '') + ' Build ' + (sys.OsBuild || '') + ' | Installed: ' + (sys.OsInstallDate || 'N/A') + ' | Uptime: ' + (sys.UptimeHours !== null && sys.UptimeHours !== undefined ? sys.UptimeHours + 'h' : 'N/A')));
 
     var bat = reportData.Battery || {};
+    var batHealthStr = (bat.OverallHealthPercent !== null && bat.OverallHealthPercent !== undefined)
+      ? ('<strong>' + bat.OverallHealthPercent + '%</strong>')
+      : ('UNAVAILABLE' + (bat.HealthNote ? ' <small style="color:var(--muted);">(' + esc(bat.HealthNote) + ')</small>' : ''));
     var batRows = kvRow('Status / Condition', badgeHtml(bat.Status) + ' ' + esc(bat.Condition || '')) +
-      kvRow('Health / Cycles', (bat.OverallHealthPercent !== null && bat.OverallHealthPercent !== undefined ? '<strong>' + bat.OverallHealthPercent + '%</strong>' : 'UNAVAILABLE') + ' | Max Cycles: ' + esc(bat.MaxCycleCount !== null && bat.MaxCycleCount !== undefined ? bat.MaxCycleCount : 'N/A')) +
+      kvRow('Health / Cycles', batHealthStr + ' | Max Cycles: ' + esc(bat.MaxCycleCount !== null && bat.MaxCycleCount !== undefined ? bat.MaxCycleCount : 'N/A')) +
       kvRow('Live Power', 'Charge: ' + esc(bat.CurrentChargePercent !== null && bat.CurrentChargePercent !== undefined ? bat.CurrentChargePercent + '%' : 'N/A') +
         ' | AC Online: ' + esc(bat.AcOnline) + ' | Voltage: ' + esc(bat.VoltageMv ? bat.VoltageMv + ' mV' : 'N/A')) +
       kvRow('AC Load Stability', (bat.AcFlickerDetected || bat.VoltageDroopDetected)
         ? badgeHtml('WARN', 'Flicker/Droop Detected (' + bat.VoltageDroopPct + '%)')
         : badgeHtml('PASS', 'Stable (Droop ' + (bat.VoltageDroopPct || 0) + '%)'));
     toArr(bat.Batteries).forEach(function (b, idx) {
-      batRows += kvRow('Battery #' + (idx + 1), esc((b.Manufacturer || '') + ' ' + (b.Id || '') + ' | Design: ' + b.DesignCapacityMWh + ' mWh | Full: ' + b.FullChargeMWh + ' mWh (' + (b.HealthPercent || '?') + '%) | Cycles: ' + (b.CycleCount !== null && b.CycleCount !== undefined ? b.CycleCount : 'N/A')));
+      var bh = (b.HealthPercent !== null && b.HealthPercent !== undefined) ? (b.HealthPercent + '%') : 'N/A';
+      batRows += kvRow('Battery #' + (idx + 1), esc((b.Manufacturer || '') + ' ' + (b.Id || '') + ' | Design: ' + b.DesignCapacityMWh + ' mWh | Full: ' + b.FullChargeMWh + ' mWh (' + bh + ') | Cycles: ' + (b.CycleCount !== null && b.CycleCount !== undefined ? b.CycleCount : 'N/A')));
     });
     document.getElementById('tbl-battery').innerHTML = batRows;
 

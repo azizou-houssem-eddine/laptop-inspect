@@ -35,7 +35,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.3.0'
+$script:ToolVersion = '1.3.1'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -1211,15 +1211,19 @@ input[type="text"], input[type="number"], select, textarea {
       kvRow('OS / Uptime', esc((sys.OsCaption || '') + ' Build ' + (sys.OsBuild || '') + ' | Installed: ' + (sys.OsInstallDate || 'N/A') + ' | Uptime: ' + (sys.UptimeHours !== null && sys.UptimeHours !== undefined ? sys.UptimeHours + 'h' : 'N/A')));
 
     var bat = reportData.Battery || {};
+    var batHealthStr = (bat.OverallHealthPercent !== null && bat.OverallHealthPercent !== undefined)
+      ? ('<strong>' + bat.OverallHealthPercent + '%</strong>')
+      : ('UNAVAILABLE' + (bat.HealthNote ? ' <small style="color:var(--muted);">(' + esc(bat.HealthNote) + ')</small>' : ''));
     var batRows = kvRow('Status / Condition', badgeHtml(bat.Status) + ' ' + esc(bat.Condition || '')) +
-      kvRow('Health / Cycles', (bat.OverallHealthPercent !== null && bat.OverallHealthPercent !== undefined ? '<strong>' + bat.OverallHealthPercent + '%</strong>' : 'UNAVAILABLE') + ' | Max Cycles: ' + esc(bat.MaxCycleCount !== null && bat.MaxCycleCount !== undefined ? bat.MaxCycleCount : 'N/A')) +
+      kvRow('Health / Cycles', batHealthStr + ' | Max Cycles: ' + esc(bat.MaxCycleCount !== null && bat.MaxCycleCount !== undefined ? bat.MaxCycleCount : 'N/A')) +
       kvRow('Live Power', 'Charge: ' + esc(bat.CurrentChargePercent !== null && bat.CurrentChargePercent !== undefined ? bat.CurrentChargePercent + '%' : 'N/A') +
         ' | AC Online: ' + esc(bat.AcOnline) + ' | Voltage: ' + esc(bat.VoltageMv ? bat.VoltageMv + ' mV' : 'N/A')) +
       kvRow('AC Load Stability', (bat.AcFlickerDetected || bat.VoltageDroopDetected)
         ? badgeHtml('WARN', 'Flicker/Droop Detected (' + bat.VoltageDroopPct + '%)')
         : badgeHtml('PASS', 'Stable (Droop ' + (bat.VoltageDroopPct || 0) + '%)'));
     toArr(bat.Batteries).forEach(function (b, idx) {
-      batRows += kvRow('Battery #' + (idx + 1), esc((b.Manufacturer || '') + ' ' + (b.Id || '') + ' | Design: ' + b.DesignCapacityMWh + ' mWh | Full: ' + b.FullChargeMWh + ' mWh (' + (b.HealthPercent || '?') + '%) | Cycles: ' + (b.CycleCount !== null && b.CycleCount !== undefined ? b.CycleCount : 'N/A')));
+      var bh = (b.HealthPercent !== null && b.HealthPercent !== undefined) ? (b.HealthPercent + '%') : 'N/A';
+      batRows += kvRow('Battery #' + (idx + 1), esc((b.Manufacturer || '') + ' ' + (b.Id || '') + ' | Design: ' + b.DesignCapacityMWh + ' mWh | Full: ' + b.FullChargeMWh + ' mWh (' + bh + ') | Cycles: ' + (b.CycleCount !== null && b.CycleCount !== undefined ? b.CycleCount : 'N/A')));
     });
     document.getElementById('tbl-battery').innerHTML = batRows;
 
@@ -2547,6 +2551,38 @@ function Test-IsCorporateMdmEnrollment {
     return $true
 }
 
+function Get-HpBiosActiveValue {
+    param([string]$RawValue = '')
+    if ([string]::IsNullOrWhiteSpace($RawValue)) { return '' }
+    $parts = $RawValue -split ','
+    foreach ($p in $parts) {
+        $t = $p.Trim()
+        if ($t.StartsWith('*')) {
+            return $t.Substring(1).Trim()
+        }
+    }
+    return $RawValue.Trim()
+}
+
+function Parse-LenovoBiosSetting {
+    param([string]$CurrentSetting = '')
+    if ([string]::IsNullOrWhiteSpace($CurrentSetting)) {
+        return [PSCustomObject]@{ Name = ''; Value = '' }
+    }
+    $clean = ($CurrentSetting -split ';', 2)[0]
+    $parts = $clean -split ',', 2
+    $name = $parts[0].Trim()
+    $val = if ($parts.Count -ge 2) { $parts[1].Trim() } else { '' }
+    return [PSCustomObject]@{ Name = $name; Value = $val }
+}
+
+function Test-BiosValueEnabled {
+    param([string]$ActiveValue = '')
+    if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
+    $v = $ActiveValue.Trim()
+    return ($v -imatch '^(Enable|Enabled|Active|Activate|Activated|Permanent|Permanently Enabled|Set|True|Yes)$')
+}
+
 function Parse-DsregcmdOutput {
     param(
         [string[]]$Lines
@@ -2792,24 +2828,28 @@ function Get-CorporateLockAudit {
     if ($hpSettings.Count -gt 0) {
         $biosVendorWmiChecked = $true
         $biosVendorUsed = 'HP (root\HP\InstrumentedBIOS)'
-        foreach ($item in $hpSettings) {
-            $n = [string]$item.Name
-            $v = [string]$item.Value
-            if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
-                $biosSettingsSummary += ("{0} = {1}" -f $n, $v)
-                if ($n -match 'Absolute|Computrace' -and $v -match 'Enable|Active|Permanent') {
-                    $biosComputraceActive = $true
-                }
-                if ($n -match 'Password|Lock BIOS' -and $v -match 'Enable|Set|True|Yes') {
-                    $biosPasswordSet = $true
-                }
-            }
-        }
-        $hpPwd = Invoke-SafeCim -Namespace 'root\HP\InstrumentedBIOS' -ClassName 'HP_BIOSPassword'
+        $hpPwd = @(Invoke-SafeCim -Namespace 'root\HP\InstrumentedBIOS' -ClassName 'HP_BIOSPassword')
+        $hpPwdClassAvailable = ($hpPwd.Count -gt 0)
         foreach ($pItem in $hpPwd) {
             if ($pItem.IsSet -eq $true -or $pItem.IsSet -eq 1) {
                 $biosPasswordSet = $true
                 $biosSettingsSummary += ("HP_BIOSPassword ({0}): Set" -f $pItem.Name)
+            } else {
+                $biosSettingsSummary += ("HP_BIOSPassword ({0}): Not Set" -f $pItem.Name)
+            }
+        }
+        foreach ($item in $hpSettings) {
+            $n = ([string]$item.Name).Trim()
+            $rawV = [string]$item.Value
+            $activeV = Get-HpBiosActiveValue -RawValue $rawV
+            if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
+                $biosSettingsSummary += ("{0} = {1}" -f $n, $activeV)
+                if ($n -match 'Absolute|Computrace' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                    $biosComputraceActive = $true
+                }
+                if (-not $hpPwdClassAvailable -and $n -match '^(Setup Password|BIOS Administrator Password|Power-On Password)$' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                    $biosPasswordSet = $true
+                }
             }
         }
     }
@@ -2823,8 +2863,9 @@ function Get-CorporateLockAudit {
             foreach ($item in $lenovoSettings) {
                 $cs = [string]$item.CurrentSetting
                 if ($cs -match 'Computrace|Absolute|Supervisor|Password|SecurityChip') {
-                    $biosSettingsSummary += $cs
-                    if ($cs -match '(Computrace|Absolute).*(Enable|Active|Permanent)') {
+                    $parsed = Parse-LenovoBiosSetting -CurrentSetting $cs
+                    $biosSettingsSummary += ("{0} = {1}" -f $parsed.Name, $parsed.Value)
+                    if ($parsed.Name -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $parsed.Value)) {
                         $biosComputraceActive = $true
                     }
                 }
@@ -2849,14 +2890,14 @@ function Get-CorporateLockAudit {
             $biosVendorWmiChecked = $true
             $biosVendorUsed = 'Dell (root\dcim\sysman)'
             foreach ($item in $dellSettings) {
-                $an = [string]$item.AttributeName
-                $cv = ($item.CurrentValue -join ',')
+                $an = ([string]$item.AttributeName).Trim()
+                $cv = ($item.CurrentValue -join ',').Trim()
                 if ($an -match 'Computrace|Absolute|AdminPwd|SysPwd|AdminSetupLockout') {
                     $biosSettingsSummary += ("{0} = {1}" -f $an, $cv)
-                    if ($an -match 'Computrace|Absolute' -and $cv -match 'Enable|Activate|Permanent') {
+                    if ($an -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
                         $biosComputraceActive = $true
                     }
-                    if ($an -match 'AdminPwd|SysPwd|AdminSetupLockout' -and $cv -match 'Set|True|Enable|Yes') {
+                    if ($an -match '^(IsAdminPasswordSet|IsSystemPasswordSet|AdminPwd|SysPwd)$' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
                         $biosPasswordSet = $true
                     }
                 }
@@ -4007,6 +4048,36 @@ function Get-StorageDiagnostics {
 # --- END 40-ram-storage.ps1 ---
 
 # --- BEGIN 50-battery-power.ps1 ---
+function Resolve-BatteryHealthPercent {
+    param(
+        [int64]$DesignCapacityMWh = 0,
+        [int64]$FullChargeMWh = 0,
+        $RemainingCapacityMWh = $null,
+        $CurrentChargePercent = $null
+    )
+
+    if ($DesignCapacityMWh -le 0 -or $FullChargeMWh -le 0) {
+        return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'Capacity telemetry unavailable' }
+    }
+
+    # Guard 1: ACPI relative-unit batteries (0..100 scale instead of mWh) often report current charge as full capacity
+    if ($DesignCapacityMWh -le 100 -and $FullChargeMWh -le 100) {
+        return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'ACPI reported relative units (<=100) instead of mWh; cannot compute wear' }
+    }
+
+    # Guard 2: Faulty firmware reporting live RemainingCapacity as FullChargeCapacity when not fully charged
+    if ($null -ne $RemainingCapacityMWh -and [int64]$RemainingCapacityMWh -gt 0 -and $null -ne $CurrentChargePercent -and [int]$CurrentChargePercent -lt 95) {
+        $diffRatio = [Math]::Abs($FullChargeMWh - [int64]$RemainingCapacityMWh) / [double]$FullChargeMWh
+        if ($diffRatio -le 0.02) {
+            return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'Firmware reported current remaining charge as FullChargeCapacity; charge to 100% to measure true health' }
+        }
+    }
+
+    $healthPct = [Math]::Round([Math]::Min(100.0, ($FullChargeMWh / [double]$DesignCapacityMWh) * 100.0), 1)
+    $wearPct = [Math]::Round(100.0 - $healthPct, 1)
+    return [PSCustomObject]@{ HealthPercent = $healthPct; WearPercent = $wearPct; Note = '' }
+}
+
 function Get-BatteryDiagnostics {
     param(
         [array]$LoadSamples = @(),
@@ -4069,6 +4140,17 @@ function Get-BatteryDiagnostics {
     $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus')
     $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery')
 
+    # Live state (collected before health resolution to cross-check faulty firmware reporting RemainingCapacity as FullChargeCapacity)
+    $wb0 = $win32Bat | Select-Object -First 1
+    $ws0 = $wmiStatus | Select-Object -First 1
+
+    $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
+    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
+    $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
+    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
+    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+
     if ($batteries.Count -eq 0 -and ($wmiStatic.Count -gt 0 -or $win32Bat.Count -gt 0)) {
         $count = [Math]::Max($wmiStatic.Count, $win32Bat.Count)
         for ($i = 0; $i -lt $count; $i++) {
@@ -4081,11 +4163,6 @@ function Get-BatteryDiagnostics {
             $full   = if ($fc -and $fc.FullChargedCapacity -gt 0) { [int64]$fc.FullChargedCapacity } elseif ($wb -and $wb.FullChargeCapacity -gt 0) { [int64]$wb.FullChargeCapacity } else { 0L }
             $cycles = if ($cc -and $null -ne $cc.CycleCount) { [int]$cc.CycleCount } else { $null }
 
-            $healthPct = if ($design -gt 0 -and $full -gt 0) {
-                [Math]::Round([Math]::Min(100.0, ($full / [double]$design) * 100.0), 1)
-            } else { $null }
-            $wearPct = if ($null -ne $healthPct) { [Math]::Round(100.0 - $healthPct, 1) } else { $null }
-
             $batteries += [PSCustomObject]@{
                 Id                 = if ($wb) { [string]$wb.DeviceID } else { "BAT$i" }
                 Manufacturer       = if ($st) { [string]$st.ManufactureName } else { '' }
@@ -4094,28 +4171,46 @@ function Get-BatteryDiagnostics {
                 DesignCapacityMWh  = $design
                 FullChargeMWh      = $full
                 CycleCount         = $cycles
-                HealthPercent      = $healthPct
-                WearPercent        = $wearPct
+                HealthPercent      = $null
+                WearPercent        = $null
             }
         }
-    } elseif ($batteries.Count -gt 0 -and $wmiCycles.Count -gt 0) {
+    } elseif ($batteries.Count -gt 0) {
         for ($i = 0; $i -lt $batteries.Count; $i++) {
             if (($null -eq $batteries[$i].CycleCount -or $batteries[$i].CycleCount -eq 0) -and $i -lt $wmiCycles.Count -and $wmiCycles[$i].CycleCount -gt 0) {
                 $batteries[$i].CycleCount = [int]$wmiCycles[$i].CycleCount
             }
+            if ($batteries[$i].DesignCapacityMWh -le 100 -and $i -lt $wmiStatic.Count -and $wmiStatic[$i].DesignedCapacity -gt 100) {
+                $batteries[$i].DesignCapacityMWh = [int64]$wmiStatic[$i].DesignedCapacity
+            }
+            if ($batteries[$i].FullChargeMWh -le 100 -and $i -lt $wmiFull.Count -and $wmiFull[$i].FullChargedCapacity -gt 100) {
+                $batteries[$i].FullChargeMWh = [int64]$wmiFull[$i].FullChargedCapacity
+            }
         }
     }
 
-    # Live state
-    $wb0 = $win32Bat | Select-Object -First 1
-    $ws0 = $wmiStatus | Select-Object -First 1
+    # Validate each battery's health against RemainingCapacity / relative-unit quirks
+    $healthNotes = @()
+    for ($i = 0; $i -lt $batteries.Count; $i++) {
+        $b = $batteries[$i]
+        $wsI = if ($i -lt $wmiStatus.Count) { $wmiStatus[$i] } else { $ws0 }
+        $wbI = if ($i -lt $win32Bat.Count) { $win32Bat[$i] } else { $wb0 }
+        $remI = if ($wsI -and $wsI.RemainingCapacity -gt 0) { [int64]$wsI.RemainingCapacity } else { $null }
+        $chgI = if ($wbI -and $null -ne $wbI.EstimatedChargeRemaining) { [int]$wbI.EstimatedChargeRemaining } else { $chargePct }
 
-    $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
-    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
-    $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
-    $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
-    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
-    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+        $resH = Resolve-BatteryHealthPercent -DesignCapacityMWh $b.DesignCapacityMWh -FullChargeMWh $b.FullChargeMWh -RemainingCapacityMWh $remI -CurrentChargePercent $chgI
+        # If XML FullCharge matched RemainingCapacity, try WMI BatteryFullChargedCapacity if larger
+        if ($null -eq $resH.HealthPercent -and $i -lt $wmiFull.Count -and $wmiFull[$i].FullChargedCapacity -gt $b.FullChargeMWh) {
+            $b.FullChargeMWh = [int64]$wmiFull[$i].FullChargedCapacity
+            $resH = Resolve-BatteryHealthPercent -DesignCapacityMWh $b.DesignCapacityMWh -FullChargeMWh $b.FullChargeMWh -RemainingCapacityMWh $remI -CurrentChargePercent $chgI
+        }
+        $b.HealthPercent = $resH.HealthPercent
+        $b.WearPercent   = $resH.WearPercent
+        if (-not [string]::IsNullOrWhiteSpace($resH.Note) -and $healthNotes -notcontains $resH.Note) {
+            $healthNotes += $resH.Note
+        }
+    }
+    $healthNoteStr = ($healthNotes -join '; ')
 
     # Analyze load stability from CPU stress samples
     $acFlickerDetected = $false
@@ -4178,6 +4273,7 @@ function Get-BatteryDiagnostics {
         BatteryCount         = $batteries.Count
         Condition            = $condition
         OverallHealthPercent = $overallHealth
+        HealthNote           = $healthNoteStr
         MaxCycleCount        = $maxCycles
         CurrentChargePercent = $chargePct
         AcOnline             = $acOnline
@@ -5165,6 +5261,17 @@ function Resolve-InstallTargets {
     return @($targets)
 }
 
+function Test-WingetSupportsDisableInteractivity {
+    param([string]$Version = '')
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $false }
+    if ($Version -eq 'DryRun') { return $true }
+    $m = [regex]::Match($Version.Trim(), '^v?(\d+)\.(\d+)')
+    if (-not $m.Success) { return $false }
+    $maj = [int]$m.Groups[1].Value
+    $min = [int]$m.Groups[2].Value
+    return ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 4))
+}
+
 function Get-WingetInfo {
     $path = ''
     try {
@@ -5185,7 +5292,7 @@ function Get-WingetInfo {
     }
 
     if ([string]::IsNullOrWhiteSpace($path)) {
-        return [PSCustomObject]@{ Available = $false; Path = ''; Version = '' }
+        return [PSCustomObject]@{ Available = $false; Path = ''; Version = ''; SupportsDisableInteractivity = $false }
     }
 
     $ver = ''
@@ -5195,9 +5302,10 @@ function Get-WingetInfo {
     } catch {}
 
     return [PSCustomObject]@{
-        Available = (-not [string]::IsNullOrWhiteSpace($ver))
-        Path      = $path
-        Version   = $ver
+        Available                    = (-not [string]::IsNullOrWhiteSpace($ver))
+        Path                         = $path
+        Version                      = $ver
+        SupportsDisableInteractivity = (Test-WingetSupportsDisableInteractivity -Version $ver)
     }
 }
 
@@ -5205,19 +5313,31 @@ function Ensure-WingetReady {
     param([switch]$AutoBootstrap)
 
     $info = Get-WingetInfo
-    if ($info.Available -or -not $AutoBootstrap) { return $info }
+    if (($info.Available -and $info.SupportsDisableInteractivity) -or -not $AutoBootstrap) { return $info }
 
     $tmpBundle = Join-Path $env:TEMP ("Microsoft.DesktopAppInstaller_{0}.msixbundle" -f $PID)
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
-        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 15 -ErrorAction Stop
-        $asset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
-        if ($asset -and $asset.browser_download_url) {
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        $downloaded = $false
+        try {
+            Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+            if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
+        } catch {
+            $downloaded = $false
+        }
+        if (-not $downloaded) {
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 15 -ErrorAction Stop
+            $asset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
+            if ($asset -and $asset.browser_download_url) {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+                if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
+            }
+        }
+        if ($downloaded) {
             Add-AppxPackage -Path $tmpBundle -ErrorAction Stop
         }
     } catch {
-        # Best-effort silent bootstrap
+        # Best-effort silent bootstrap / update
     } finally {
         if (Test-Path -LiteralPath $tmpBundle) {
             Remove-Item -LiteralPath $tmpBundle -Force -ErrorAction SilentlyContinue
@@ -5230,30 +5350,34 @@ function Ensure-WingetReady {
 function Build-WingetInstallArgs {
     param(
         [Parameter(Mandatory = $true)][string]$WingetId,
-        [string]$Source = 'winget'
+        [string]$Source = 'winget',
+        [bool]$DisableInteractivity = $true
     )
     if ([string]::IsNullOrWhiteSpace($Source)) { $Source = 'winget' }
-    return @(
+    $args = @(
         'install',
         '--id', $WingetId,
         '--exact',
         '--source', $Source,
         '--silent',
         '--accept-package-agreements',
-        '--accept-source-agreements',
-        '--disable-interactivity'
+        '--accept-source-agreements'
     )
+    if ($DisableInteractivity) { $args += '--disable-interactivity' }
+    return $args
 }
 
 function Build-WingetUpgradeAllArgs {
-    return @(
+    param([bool]$DisableInteractivity = $true)
+    $args = @(
         'upgrade',
         '--all',
         '--silent',
         '--accept-package-agreements',
-        '--accept-source-agreements',
-        '--disable-interactivity'
+        '--accept-source-agreements'
     )
+    if ($DisableInteractivity) { $args += '--disable-interactivity' }
+    return $args
 }
 
 function ConvertTo-WingetInstallResult {
@@ -5301,10 +5425,24 @@ function Invoke-SilentAppInstallBatch {
 
     $winget = if ($DryRun) {
         $wi = Get-WingetInfo
-        if (-not $wi.Available) { [PSCustomObject]@{ Available = $true; Path = 'winget.exe'; Version = 'DryRun' } } else { $wi }
+        if (-not $wi.Available) { [PSCustomObject]@{ Available = $true; Path = 'winget.exe'; Version = 'DryRun'; SupportsDisableInteractivity = $true } } else { $wi }
     } else {
-        Ensure-WingetReady -AutoBootstrap
+        $preWg = Get-WingetInfo
+        if (-not $preWg.Available) {
+            & $addLog 'Winget not found; attempting silent bootstrap of latest App Installer...'
+        } elseif (-not $preWg.SupportsDisableInteractivity) {
+            & $addLog ("Winget {0} is outdated (< v1.4); updating Winget first to enable --disable-interactivity..." -f $preWg.Version)
+        }
+        $postWg = Ensure-WingetReady -AutoBootstrap
+        if ($postWg.Available -and ($postWg.Version -ne $preWg.Version)) {
+            & $addLog ("Winget updated to {0}." -f $postWg.Version)
+        } elseif ($postWg.Available -and -not $postWg.SupportsDisableInteractivity) {
+            & $addLog ("Winget {0} could not be updated; falling back to --silent without --disable-interactivity." -f $postWg.Version)
+        }
+        $postWg
     }
+
+    $useDisableInteractivity = [bool]$winget.SupportsDisableInteractivity
 
     if ($ProgressState) {
         $ProgressState.Winget = $winget
@@ -5317,14 +5455,14 @@ function Invoke-SilentAppInstallBatch {
         $jobs += [PSCustomObject]@{
             Name     = $t.Name
             WingetId = $t.WingetId
-            Args     = (Build-WingetInstallArgs -WingetId $t.WingetId -Source $t.Source)
+            Args     = (Build-WingetInstallArgs -WingetId $t.WingetId -Source $t.Source -DisableInteractivity $useDisableInteractivity)
         }
     }
     if ($UpgradeAll) {
         $jobs += [PSCustomObject]@{
             Name     = 'Upgrade All Installed Apps'
             WingetId = '--all'
-            Args     = (Build-WingetUpgradeAllArgs)
+            Args     = (Build-WingetUpgradeAllArgs -DisableInteractivity $useDisableInteractivity)
         }
     }
 
@@ -5891,7 +6029,8 @@ function Show-TuiExecutiveSummary {
     $batTxt = if ($bat.BatteryCount -eq 0) {
         $bat.Condition
     } else {
-        ("{0}% Health ({1}) | Cycles: {2} | Charge: {3}% | AC: {4}" -f $bat.OverallHealthPercent, $bat.Condition, $(if ($null -ne $bat.MaxCycleCount) { $bat.MaxCycleCount } else { 'N/A' }), $bat.CurrentChargePercent, $(if ($bat.AcOnline) { 'Online' } else { 'Battery' }))
+        $hpTxt = if ($null -ne $bat.OverallHealthPercent) { "$($bat.OverallHealthPercent)% Health" } else { 'Health N/A' }
+        ("{0} ({1}) | Cycles: {2} | Charge: {3}% | AC: {4}" -f $hpTxt, $bat.Condition, $(if ($null -ne $bat.MaxCycleCount) { $bat.MaxCycleCount } else { 'N/A' }), $bat.CurrentChargePercent, $(if ($bat.AcOnline) { 'Online' } else { 'Battery' }))
     }
     $hwBat = ("    Battery : {0}" -f $batTxt)
 
@@ -6494,7 +6633,7 @@ function Start-ReportHttpServer {
                     $installState.CurrentApp = ''
 
                     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-                    foreach ($fnName in @('Get-AppCatalog','Get-AppPresets','Test-SafeWingetId','Resolve-InstallTargets','Get-WingetInfo','Ensure-WingetReady','Build-WingetInstallArgs','Build-WingetUpgradeAllArgs','ConvertTo-WingetInstallResult','Invoke-SilentAppInstallBatch')) {
+                    foreach ($fnName in @('Get-AppCatalog','Get-AppPresets','Test-SafeWingetId','Resolve-InstallTargets','Test-WingetSupportsDisableInteractivity','Get-WingetInfo','Ensure-WingetReady','Build-WingetInstallArgs','Build-WingetUpgradeAllArgs','ConvertTo-WingetInstallResult','Invoke-SilentAppInstallBatch')) {
                         $fnDef = (Get-Command -Name $fnName -ErrorAction Stop).Definition
                         $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnDef)))
                     }
@@ -6835,7 +6974,8 @@ function Invoke-LaptopInspect {
         $swStep.Restart()
         Write-TuiStepStart -Index 7 -Total 9 -Title 'Battery & AC Stability'
         $batInfo = Get-BatteryDiagnostics -LoadSamples $cpuInfo.LoadSamples -IsLaptop $sysInfo.IsLaptop
-        $batSum = if ($batInfo.BatteryCount -gt 0) { "{0}% ({1}, {2} cycles)" -f $batInfo.OverallHealthPercent, $batInfo.Condition, $(if ($null -ne $batInfo.MaxCycleCount) { $batInfo.MaxCycleCount } else { 'N/A' }) } else { $batInfo.Condition }
+        $batHpSum = if ($null -ne $batInfo.OverallHealthPercent) { "$($batInfo.OverallHealthPercent)% Health" } else { 'Health N/A' }
+        $batSum = if ($batInfo.BatteryCount -gt 0) { "{0} ({1}, {2} cycles) | Charge: {3}%" -f $batHpSum, $batInfo.Condition, $(if ($null -ne $batInfo.MaxCycleCount) { $batInfo.MaxCycleCount } else { 'N/A' }), $(if ($null -ne $batInfo.CurrentChargePercent) { $batInfo.CurrentChargePercent } else { 'N/A' }) } else { $batInfo.Condition }
         Complete-TuiStep -Index 7 -Total 9 -Title 'Battery & AC Stability' -Status $batInfo.Status -Summary $batSum -Seconds $swStep.Elapsed.TotalSeconds
 
         $swStep.Restart()

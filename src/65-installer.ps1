@@ -152,6 +152,17 @@ function Resolve-InstallTargets {
     return @($targets)
 }
 
+function Test-WingetSupportsDisableInteractivity {
+    param([string]$Version = '')
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $false }
+    if ($Version -eq 'DryRun') { return $true }
+    $m = [regex]::Match($Version.Trim(), '^v?(\d+)\.(\d+)')
+    if (-not $m.Success) { return $false }
+    $maj = [int]$m.Groups[1].Value
+    $min = [int]$m.Groups[2].Value
+    return ($maj -gt 1 -or ($maj -eq 1 -and $min -ge 4))
+}
+
 function Get-WingetInfo {
     $path = ''
     try {
@@ -172,7 +183,7 @@ function Get-WingetInfo {
     }
 
     if ([string]::IsNullOrWhiteSpace($path)) {
-        return [PSCustomObject]@{ Available = $false; Path = ''; Version = '' }
+        return [PSCustomObject]@{ Available = $false; Path = ''; Version = ''; SupportsDisableInteractivity = $false }
     }
 
     $ver = ''
@@ -182,9 +193,10 @@ function Get-WingetInfo {
     } catch {}
 
     return [PSCustomObject]@{
-        Available = (-not [string]::IsNullOrWhiteSpace($ver))
-        Path      = $path
-        Version   = $ver
+        Available                    = (-not [string]::IsNullOrWhiteSpace($ver))
+        Path                         = $path
+        Version                      = $ver
+        SupportsDisableInteractivity = (Test-WingetSupportsDisableInteractivity -Version $ver)
     }
 }
 
@@ -192,19 +204,31 @@ function Ensure-WingetReady {
     param([switch]$AutoBootstrap)
 
     $info = Get-WingetInfo
-    if ($info.Available -or -not $AutoBootstrap) { return $info }
+    if (($info.Available -and $info.SupportsDisableInteractivity) -or -not $AutoBootstrap) { return $info }
 
     $tmpBundle = Join-Path $env:TEMP ("Microsoft.DesktopAppInstaller_{0}.msixbundle" -f $PID)
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
-        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 15 -ErrorAction Stop
-        $asset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
-        if ($asset -and $asset.browser_download_url) {
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+        $downloaded = $false
+        try {
+            Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+            if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
+        } catch {
+            $downloaded = $false
+        }
+        if (-not $downloaded) {
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 15 -ErrorAction Stop
+            $asset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
+            if ($asset -and $asset.browser_download_url) {
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+                if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
+            }
+        }
+        if ($downloaded) {
             Add-AppxPackage -Path $tmpBundle -ErrorAction Stop
         }
     } catch {
-        # Best-effort silent bootstrap
+        # Best-effort silent bootstrap / update
     } finally {
         if (Test-Path -LiteralPath $tmpBundle) {
             Remove-Item -LiteralPath $tmpBundle -Force -ErrorAction SilentlyContinue
@@ -217,30 +241,34 @@ function Ensure-WingetReady {
 function Build-WingetInstallArgs {
     param(
         [Parameter(Mandatory = $true)][string]$WingetId,
-        [string]$Source = 'winget'
+        [string]$Source = 'winget',
+        [bool]$DisableInteractivity = $true
     )
     if ([string]::IsNullOrWhiteSpace($Source)) { $Source = 'winget' }
-    return @(
+    $args = @(
         'install',
         '--id', $WingetId,
         '--exact',
         '--source', $Source,
         '--silent',
         '--accept-package-agreements',
-        '--accept-source-agreements',
-        '--disable-interactivity'
+        '--accept-source-agreements'
     )
+    if ($DisableInteractivity) { $args += '--disable-interactivity' }
+    return $args
 }
 
 function Build-WingetUpgradeAllArgs {
-    return @(
+    param([bool]$DisableInteractivity = $true)
+    $args = @(
         'upgrade',
         '--all',
         '--silent',
         '--accept-package-agreements',
-        '--accept-source-agreements',
-        '--disable-interactivity'
+        '--accept-source-agreements'
     )
+    if ($DisableInteractivity) { $args += '--disable-interactivity' }
+    return $args
 }
 
 function ConvertTo-WingetInstallResult {
@@ -288,10 +316,24 @@ function Invoke-SilentAppInstallBatch {
 
     $winget = if ($DryRun) {
         $wi = Get-WingetInfo
-        if (-not $wi.Available) { [PSCustomObject]@{ Available = $true; Path = 'winget.exe'; Version = 'DryRun' } } else { $wi }
+        if (-not $wi.Available) { [PSCustomObject]@{ Available = $true; Path = 'winget.exe'; Version = 'DryRun'; SupportsDisableInteractivity = $true } } else { $wi }
     } else {
-        Ensure-WingetReady -AutoBootstrap
+        $preWg = Get-WingetInfo
+        if (-not $preWg.Available) {
+            & $addLog 'Winget not found; attempting silent bootstrap of latest App Installer...'
+        } elseif (-not $preWg.SupportsDisableInteractivity) {
+            & $addLog ("Winget {0} is outdated (< v1.4); updating Winget first to enable --disable-interactivity..." -f $preWg.Version)
+        }
+        $postWg = Ensure-WingetReady -AutoBootstrap
+        if ($postWg.Available -and ($postWg.Version -ne $preWg.Version)) {
+            & $addLog ("Winget updated to {0}." -f $postWg.Version)
+        } elseif ($postWg.Available -and -not $postWg.SupportsDisableInteractivity) {
+            & $addLog ("Winget {0} could not be updated; falling back to --silent without --disable-interactivity." -f $postWg.Version)
+        }
+        $postWg
     }
+
+    $useDisableInteractivity = [bool]$winget.SupportsDisableInteractivity
 
     if ($ProgressState) {
         $ProgressState.Winget = $winget
@@ -304,14 +346,14 @@ function Invoke-SilentAppInstallBatch {
         $jobs += [PSCustomObject]@{
             Name     = $t.Name
             WingetId = $t.WingetId
-            Args     = (Build-WingetInstallArgs -WingetId $t.WingetId -Source $t.Source)
+            Args     = (Build-WingetInstallArgs -WingetId $t.WingetId -Source $t.Source -DisableInteractivity $useDisableInteractivity)
         }
     }
     if ($UpgradeAll) {
         $jobs += [PSCustomObject]@{
             Name     = 'Upgrade All Installed Apps'
             WingetId = '--all'
-            Args     = (Build-WingetUpgradeAllArgs)
+            Args     = (Build-WingetUpgradeAllArgs -DisableInteractivity $useDisableInteractivity)
         }
     }
 

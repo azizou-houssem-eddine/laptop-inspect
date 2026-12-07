@@ -230,7 +230,8 @@ function Show-TuiExecutiveSummary {
     $batTxt = if ($bat.BatteryCount -eq 0) {
         $bat.Condition
     } else {
-        ("{0}% Health ({1}) | Cycles: {2} | Charge: {3}% | AC: {4}" -f $bat.OverallHealthPercent, $bat.Condition, $(if ($null -ne $bat.MaxCycleCount) { $bat.MaxCycleCount } else { 'N/A' }), $bat.CurrentChargePercent, $(if ($bat.AcOnline) { 'Online' } else { 'Battery' }))
+        $hpTxt = if ($null -ne $bat.OverallHealthPercent) { "$($bat.OverallHealthPercent)% Health" } else { 'Health N/A' }
+        ("{0} ({1}) | Cycles: {2} | Charge: {3}% | AC: {4}" -f $hpTxt, $bat.Condition, $(if ($null -ne $bat.MaxCycleCount) { $bat.MaxCycleCount } else { 'N/A' }), $bat.CurrentChargePercent, $(if ($bat.AcOnline) { 'Online' } else { 'Battery' }))
     }
     $hwBat = ("    Battery : {0}" -f $batTxt)
 

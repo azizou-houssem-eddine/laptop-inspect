@@ -361,6 +361,14 @@ try {
             { Resolve-InstallTargets -KeysOrIds @('bad&id') } | Should Throw
         }
 
+        It 'Test-WingetSupportsDisableInteractivity detects v1.4+ capability accurately' {
+            Test-WingetSupportsDisableInteractivity -Version 'v1.3.2691' | Should Be $false
+            Test-WingetSupportsDisableInteractivity -Version 'v1.4.10173' | Should Be $true
+            Test-WingetSupportsDisableInteractivity -Version 'v1.30.310' | Should Be $true
+            Test-WingetSupportsDisableInteractivity -Version '2.0.0' | Should Be $true
+            Test-WingetSupportsDisableInteractivity -Version '' | Should Be $false
+        }
+
         It 'Build-WingetInstallArgs includes silent and zero-prompt agreement flags' {
             $args = Build-WingetInstallArgs -WingetId 'Google.Chrome' -Source 'winget'
             ($args -contains '--silent') | Should Be $true
@@ -368,6 +376,10 @@ try {
             ($args -contains '--accept-source-agreements') | Should Be $true
             ($args -contains '--disable-interactivity') | Should Be $true
             ($args -contains '--exact') | Should Be $true
+
+            $legacyArgs = Build-WingetInstallArgs -WingetId 'Google.Chrome' -Source 'winget' -DisableInteractivity $false
+            ($legacyArgs -contains '--disable-interactivity') | Should Be $false
+            ($legacyArgs -contains '--silent') | Should Be $true
         }
 
         It 'ConvertTo-WingetInstallResult maps standard Winget exit codes accurately' {
@@ -405,6 +417,64 @@ try {
             Test-IsCorporateMdmEnrollment -ProviderID 'MS DM Server' -DiscoveryUrl 'https://enrollment.manage.microsoft.com/enrollmentserver/discovery.svc' -EnrollmentType 6 | Should Be $true
             Test-IsCorporateMdmEnrollment -ProviderID 'WMI_Bridge_SCCM_Server' -AADTenantID '11111111-2222-3333-4444-555555555555' | Should Be $true
             Test-IsCorporateMdmEnrollment -ProviderID 'WorkspaceONE' -EnrollmentType 6 | Should Be $true
+        }
+    }
+
+    Describe 'Vendor BIOS WMI False-Positive Guards (10-corporate-lock.ps1)' {
+        It 'Extracts only the *-marked active option from HP_BIOSSetting Value strings' {
+            Get-HpBiosActiveValue -RawValue '*Disable,Enable' | Should Be 'Disable'
+            Get-HpBiosActiveValue -RawValue 'Disable,*Enable' | Should Be 'Enable'
+            Get-HpBiosActiveValue -RawValue '*Not Set,Set' | Should Be 'Not Set'
+            Get-HpBiosActiveValue -RawValue 'Not Set,*Set' | Should Be 'Set'
+            Get-HpBiosActiveValue -RawValue '*Inactive,Active' | Should Be 'Inactive'
+        }
+
+        It 'Rejects negated states like Not Set, Inactive, Deactivate, Permanently Disabled' {
+            Test-BiosValueEnabled -ActiveValue 'Disable' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Disabled' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Not Set' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Inactive' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Deactivate' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Deactivated' | Should Be $false
+            Test-BiosValueEnabled -ActiveValue 'Permanently Disabled' | Should Be $false
+
+            Test-BiosValueEnabled -ActiveValue 'Enable' | Should Be $true
+            Test-BiosValueEnabled -ActiveValue 'Set' | Should Be $true
+            Test-BiosValueEnabled -ActiveValue 'Active' | Should Be $true
+            Test-BiosValueEnabled -ActiveValue 'Activated' | Should Be $true
+            Test-BiosValueEnabled -ActiveValue 'Permanently Enabled' | Should Be $true
+        }
+
+        It 'Parses Lenovo CurrentSetting name and active value cleanly' {
+            $p = Parse-LenovoBiosSetting -CurrentSetting 'ComputraceModuleActivation,Inactive;[Optional:Disabled,Enabled]'
+            $p.Name | Should Be 'ComputraceModuleActivation'
+            $p.Value | Should Be 'Inactive'
+            Test-BiosValueEnabled -ActiveValue $p.Value | Should Be $false
+        }
+    }
+
+    Describe 'Battery Health vs Charge Guards (50-battery-power.ps1)' {
+        It 'Computes normal mWh battery health accurately' {
+            $r = Resolve-BatteryHealthPercent -DesignCapacityMWh 50000 -FullChargeMWh 44000 -RemainingCapacityMWh 22000 -CurrentChargePercent 50
+            $r.HealthPercent | Should Be 88.0
+            $r.WearPercent | Should Be 12.0
+        }
+
+        It 'Rejects relative-unit ACPI capacities (<=100) so current charge is not treated as health' {
+            $r = Resolve-BatteryHealthPercent -DesignCapacityMWh 100 -FullChargeMWh 64 -RemainingCapacityMWh 64 -CurrentChargePercent 64
+            $r.HealthPercent | Should Be $null
+            $r.Note | Should Match 'relative units'
+        }
+
+        It 'Rejects faulty firmware reporting RemainingCapacity as FullChargeCapacity when <95% charged' {
+            $r = Resolve-BatteryHealthPercent -DesignCapacityMWh 50000 -FullChargeMWh 32000 -RemainingCapacityMWh 32000 -CurrentChargePercent 64
+            $r.HealthPercent | Should Be $null
+            $r.Note | Should Match 'remaining charge'
+        }
+
+        It 'Allows FullChargeCapacity == RemainingCapacity when battery is actually at 100% charge' {
+            $r = Resolve-BatteryHealthPercent -DesignCapacityMWh 50000 -FullChargeMWh 45000 -RemainingCapacityMWh 45000 -CurrentChargePercent 100
+            $r.HealthPercent | Should Be 90.0
         }
     }
 

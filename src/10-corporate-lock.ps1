@@ -16,6 +16,38 @@ function Test-IsCorporateMdmEnrollment {
     return $true
 }
 
+function Get-HpBiosActiveValue {
+    param([string]$RawValue = '')
+    if ([string]::IsNullOrWhiteSpace($RawValue)) { return '' }
+    $parts = $RawValue -split ','
+    foreach ($p in $parts) {
+        $t = $p.Trim()
+        if ($t.StartsWith('*')) {
+            return $t.Substring(1).Trim()
+        }
+    }
+    return $RawValue.Trim()
+}
+
+function Parse-LenovoBiosSetting {
+    param([string]$CurrentSetting = '')
+    if ([string]::IsNullOrWhiteSpace($CurrentSetting)) {
+        return [PSCustomObject]@{ Name = ''; Value = '' }
+    }
+    $clean = ($CurrentSetting -split ';', 2)[0]
+    $parts = $clean -split ',', 2
+    $name = $parts[0].Trim()
+    $val = if ($parts.Count -ge 2) { $parts[1].Trim() } else { '' }
+    return [PSCustomObject]@{ Name = $name; Value = $val }
+}
+
+function Test-BiosValueEnabled {
+    param([string]$ActiveValue = '')
+    if ([string]::IsNullOrWhiteSpace($ActiveValue)) { return $false }
+    $v = $ActiveValue.Trim()
+    return ($v -imatch '^(Enable|Enabled|Active|Activate|Activated|Permanent|Permanently Enabled|Set|True|Yes)$')
+}
+
 function Parse-DsregcmdOutput {
     param(
         [string[]]$Lines
@@ -261,24 +293,28 @@ function Get-CorporateLockAudit {
     if ($hpSettings.Count -gt 0) {
         $biosVendorWmiChecked = $true
         $biosVendorUsed = 'HP (root\HP\InstrumentedBIOS)'
-        foreach ($item in $hpSettings) {
-            $n = [string]$item.Name
-            $v = [string]$item.Value
-            if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
-                $biosSettingsSummary += ("{0} = {1}" -f $n, $v)
-                if ($n -match 'Absolute|Computrace' -and $v -match 'Enable|Active|Permanent') {
-                    $biosComputraceActive = $true
-                }
-                if ($n -match 'Password|Lock BIOS' -and $v -match 'Enable|Set|True|Yes') {
-                    $biosPasswordSet = $true
-                }
-            }
-        }
-        $hpPwd = Invoke-SafeCim -Namespace 'root\HP\InstrumentedBIOS' -ClassName 'HP_BIOSPassword'
+        $hpPwd = @(Invoke-SafeCim -Namespace 'root\HP\InstrumentedBIOS' -ClassName 'HP_BIOSPassword')
+        $hpPwdClassAvailable = ($hpPwd.Count -gt 0)
         foreach ($pItem in $hpPwd) {
             if ($pItem.IsSet -eq $true -or $pItem.IsSet -eq 1) {
                 $biosPasswordSet = $true
                 $biosSettingsSummary += ("HP_BIOSPassword ({0}): Set" -f $pItem.Name)
+            } else {
+                $biosSettingsSummary += ("HP_BIOSPassword ({0}): Not Set" -f $pItem.Name)
+            }
+        }
+        foreach ($item in $hpSettings) {
+            $n = ([string]$item.Name).Trim()
+            $rawV = [string]$item.Value
+            $activeV = Get-HpBiosActiveValue -RawValue $rawV
+            if ($n -match 'Absolute|Computrace|Setup Password|BIOS Administrator|Sure Admin|Sure Start|Sure Recover|Ownership Tag|Lock BIOS') {
+                $biosSettingsSummary += ("{0} = {1}" -f $n, $activeV)
+                if ($n -match 'Absolute|Computrace' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                    $biosComputraceActive = $true
+                }
+                if (-not $hpPwdClassAvailable -and $n -match '^(Setup Password|BIOS Administrator Password|Power-On Password)$' -and (Test-BiosValueEnabled -ActiveValue $activeV)) {
+                    $biosPasswordSet = $true
+                }
             }
         }
     }
@@ -292,8 +328,9 @@ function Get-CorporateLockAudit {
             foreach ($item in $lenovoSettings) {
                 $cs = [string]$item.CurrentSetting
                 if ($cs -match 'Computrace|Absolute|Supervisor|Password|SecurityChip') {
-                    $biosSettingsSummary += $cs
-                    if ($cs -match '(Computrace|Absolute).*(Enable|Active|Permanent)') {
+                    $parsed = Parse-LenovoBiosSetting -CurrentSetting $cs
+                    $biosSettingsSummary += ("{0} = {1}" -f $parsed.Name, $parsed.Value)
+                    if ($parsed.Name -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $parsed.Value)) {
                         $biosComputraceActive = $true
                     }
                 }
@@ -318,14 +355,14 @@ function Get-CorporateLockAudit {
             $biosVendorWmiChecked = $true
             $biosVendorUsed = 'Dell (root\dcim\sysman)'
             foreach ($item in $dellSettings) {
-                $an = [string]$item.AttributeName
-                $cv = ($item.CurrentValue -join ',')
+                $an = ([string]$item.AttributeName).Trim()
+                $cv = ($item.CurrentValue -join ',').Trim()
                 if ($an -match 'Computrace|Absolute|AdminPwd|SysPwd|AdminSetupLockout') {
                     $biosSettingsSummary += ("{0} = {1}" -f $an, $cv)
-                    if ($an -match 'Computrace|Absolute' -and $cv -match 'Enable|Activate|Permanent') {
+                    if ($an -match 'Computrace|Absolute' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
                         $biosComputraceActive = $true
                     }
-                    if ($an -match 'AdminPwd|SysPwd|AdminSetupLockout' -and $cv -match 'Set|True|Enable|Yes') {
+                    if ($an -match '^(IsAdminPasswordSet|IsSystemPasswordSet|AdminPwd|SysPwd)$' -and (Test-BiosValueEnabled -ActiveValue $cv)) {
                         $biosPasswordSet = $true
                     }
                 }

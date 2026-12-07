@@ -47,7 +47,7 @@ Running `irm is.gd/lapcheck | iex` in an interactive PowerShell window launches 
 
 ### Offline USB Usage
 
-1. Download `LaptopInspect-v1.3.0.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
+1. Download `LaptopInspect-v1.3.1.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
 2. Extract to a USB flash drive.
 3. Double-click `RUN.bat` (auto-requests Admin elevation) or run `.\inspect.ps1` in PowerShell.
 
@@ -88,7 +88,7 @@ Because browsers restrict camera/microphone access on `file://`, LaptopInspect s
 
 ### 4. Silent Automatic Software Installer (Ninite / Chris Titus Tech Style — Zero Prompts)
 Available both inside **Section 4** of the browser UI and standalone via CLI/`irm | iex`:
-- **Zero Prompts:** Every package installs automatically with `--silent --accept-package-agreements --accept-source-agreements --disable-interactivity` (no "Next" or "Accept Agreement" popups) and automatically bootstraps Winget if missing on fresh Windows installs.
+- **Zero Prompts:** Every package installs automatically with `--silent --accept-package-agreements --accept-source-agreements --disable-interactivity` (no "Next" or "Accept Agreement" popups) and automatically bootstraps or updates outdated Winget (`< v1.4`) before installing.
 - **39 Verified Packages (7 Categories):** Browsers (Chrome, Firefox, Brave), Essentials/Office (7-Zip, WinRAR, Acrobat, SumatraPDF, LibreOffice, Notepad++), Media (VLC, K-Lite, Spotify), Runtimes (VC++ x64/x86, .NET 8, DirectX, Java), Hardware Bench (HWiNFO, CrystalDiskInfo/Mark, CPU-Z, GPU-Z, OCCT, BleachBit), Communication/Remote (WhatsApp, Zoom, Discord, Telegram, AnyDesk, TeamViewer), Utilities/Dev (Everything, ShareX, Greenshot, PowerToys, qBittorrent, VS Code, Git, Python 3.12, Steam).
 - **1-Click Presets:** `essentials` (*Resale Essentials*), `office` (*Office & Student*), `tech` (*Technician Bench*), `dev` (*Developer Pack*), plus custom Winget IDs and `Upgrade All Existing Apps`.
 

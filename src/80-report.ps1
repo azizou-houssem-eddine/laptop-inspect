@@ -238,7 +238,7 @@ function Start-ReportHttpServer {
                     $installState.CurrentApp = ''
 
                     $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-                    foreach ($fnName in @('Get-AppCatalog','Get-AppPresets','Test-SafeWingetId','Resolve-InstallTargets','Get-WingetInfo','Ensure-WingetReady','Build-WingetInstallArgs','Build-WingetUpgradeAllArgs','ConvertTo-WingetInstallResult','Invoke-SilentAppInstallBatch')) {
+                    foreach ($fnName in @('Get-AppCatalog','Get-AppPresets','Test-SafeWingetId','Resolve-InstallTargets','Test-WingetSupportsDisableInteractivity','Get-WingetInfo','Ensure-WingetReady','Build-WingetInstallArgs','Build-WingetUpgradeAllArgs','ConvertTo-WingetInstallResult','Invoke-SilentAppInstallBatch')) {
                         $fnDef = (Get-Command -Name $fnName -ErrorAction Stop).Definition
                         $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnDef)))
                     }
@@ -579,7 +579,8 @@ function Invoke-LaptopInspect {
         $swStep.Restart()
         Write-TuiStepStart -Index 7 -Total 9 -Title 'Battery & AC Stability'
         $batInfo = Get-BatteryDiagnostics -LoadSamples $cpuInfo.LoadSamples -IsLaptop $sysInfo.IsLaptop
-        $batSum = if ($batInfo.BatteryCount -gt 0) { "{0}% ({1}, {2} cycles)" -f $batInfo.OverallHealthPercent, $batInfo.Condition, $(if ($null -ne $batInfo.MaxCycleCount) { $batInfo.MaxCycleCount } else { 'N/A' }) } else { $batInfo.Condition }
+        $batHpSum = if ($null -ne $batInfo.OverallHealthPercent) { "$($batInfo.OverallHealthPercent)% Health" } else { 'Health N/A' }
+        $batSum = if ($batInfo.BatteryCount -gt 0) { "{0} ({1}, {2} cycles) | Charge: {3}%" -f $batHpSum, $batInfo.Condition, $(if ($null -ne $batInfo.MaxCycleCount) { $batInfo.MaxCycleCount } else { 'N/A' }), $(if ($null -ne $batInfo.CurrentChargePercent) { $batInfo.CurrentChargePercent } else { 'N/A' }) } else { $batInfo.Condition }
         Complete-TuiStep -Index 7 -Total 9 -Title 'Battery & AC Stability' -Status $batInfo.Status -Summary $batSum -Seconds $swStep.Elapsed.TotalSeconds
 
         $swStep.Restart()

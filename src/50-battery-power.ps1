@@ -1,3 +1,33 @@
+function Resolve-BatteryHealthPercent {
+    param(
+        [int64]$DesignCapacityMWh = 0,
+        [int64]$FullChargeMWh = 0,
+        $RemainingCapacityMWh = $null,
+        $CurrentChargePercent = $null
+    )
+
+    if ($DesignCapacityMWh -le 0 -or $FullChargeMWh -le 0) {
+        return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'Capacity telemetry unavailable' }
+    }
+
+    # Guard 1: ACPI relative-unit batteries (0..100 scale instead of mWh) often report current charge as full capacity
+    if ($DesignCapacityMWh -le 100 -and $FullChargeMWh -le 100) {
+        return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'ACPI reported relative units (<=100) instead of mWh; cannot compute wear' }
+    }
+
+    # Guard 2: Faulty firmware reporting live RemainingCapacity as FullChargeCapacity when not fully charged
+    if ($null -ne $RemainingCapacityMWh -and [int64]$RemainingCapacityMWh -gt 0 -and $null -ne $CurrentChargePercent -and [int]$CurrentChargePercent -lt 95) {
+        $diffRatio = [Math]::Abs($FullChargeMWh - [int64]$RemainingCapacityMWh) / [double]$FullChargeMWh
+        if ($diffRatio -le 0.02) {
+            return [PSCustomObject]@{ HealthPercent = $null; WearPercent = $null; Note = 'Firmware reported current remaining charge as FullChargeCapacity; charge to 100% to measure true health' }
+        }
+    }
+
+    $healthPct = [Math]::Round([Math]::Min(100.0, ($FullChargeMWh / [double]$DesignCapacityMWh) * 100.0), 1)
+    $wearPct = [Math]::Round(100.0 - $healthPct, 1)
+    return [PSCustomObject]@{ HealthPercent = $healthPct; WearPercent = $wearPct; Note = '' }
+}
+
 function Get-BatteryDiagnostics {
     param(
         [array]$LoadSamples = @(),
@@ -60,6 +90,17 @@ function Get-BatteryDiagnostics {
     $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus')
     $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery')
 
+    # Live state (collected before health resolution to cross-check faulty firmware reporting RemainingCapacity as FullChargeCapacity)
+    $wb0 = $win32Bat | Select-Object -First 1
+    $ws0 = $wmiStatus | Select-Object -First 1
+
+    $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
+    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
+    $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
+    $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
+    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
+    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+
     if ($batteries.Count -eq 0 -and ($wmiStatic.Count -gt 0 -or $win32Bat.Count -gt 0)) {
         $count = [Math]::Max($wmiStatic.Count, $win32Bat.Count)
         for ($i = 0; $i -lt $count; $i++) {
@@ -72,11 +113,6 @@ function Get-BatteryDiagnostics {
             $full   = if ($fc -and $fc.FullChargedCapacity -gt 0) { [int64]$fc.FullChargedCapacity } elseif ($wb -and $wb.FullChargeCapacity -gt 0) { [int64]$wb.FullChargeCapacity } else { 0L }
             $cycles = if ($cc -and $null -ne $cc.CycleCount) { [int]$cc.CycleCount } else { $null }
 
-            $healthPct = if ($design -gt 0 -and $full -gt 0) {
-                [Math]::Round([Math]::Min(100.0, ($full / [double]$design) * 100.0), 1)
-            } else { $null }
-            $wearPct = if ($null -ne $healthPct) { [Math]::Round(100.0 - $healthPct, 1) } else { $null }
-
             $batteries += [PSCustomObject]@{
                 Id                 = if ($wb) { [string]$wb.DeviceID } else { "BAT$i" }
                 Manufacturer       = if ($st) { [string]$st.ManufactureName } else { '' }
@@ -85,28 +121,46 @@ function Get-BatteryDiagnostics {
                 DesignCapacityMWh  = $design
                 FullChargeMWh      = $full
                 CycleCount         = $cycles
-                HealthPercent      = $healthPct
-                WearPercent        = $wearPct
+                HealthPercent      = $null
+                WearPercent        = $null
             }
         }
-    } elseif ($batteries.Count -gt 0 -and $wmiCycles.Count -gt 0) {
+    } elseif ($batteries.Count -gt 0) {
         for ($i = 0; $i -lt $batteries.Count; $i++) {
             if (($null -eq $batteries[$i].CycleCount -or $batteries[$i].CycleCount -eq 0) -and $i -lt $wmiCycles.Count -and $wmiCycles[$i].CycleCount -gt 0) {
                 $batteries[$i].CycleCount = [int]$wmiCycles[$i].CycleCount
             }
+            if ($batteries[$i].DesignCapacityMWh -le 100 -and $i -lt $wmiStatic.Count -and $wmiStatic[$i].DesignedCapacity -gt 100) {
+                $batteries[$i].DesignCapacityMWh = [int64]$wmiStatic[$i].DesignedCapacity
+            }
+            if ($batteries[$i].FullChargeMWh -le 100 -and $i -lt $wmiFull.Count -and $wmiFull[$i].FullChargedCapacity -gt 100) {
+                $batteries[$i].FullChargeMWh = [int64]$wmiFull[$i].FullChargedCapacity
+            }
         }
     }
 
-    # Live state
-    $wb0 = $win32Bat | Select-Object -First 1
-    $ws0 = $wmiStatus | Select-Object -First 1
+    # Validate each battery's health against RemainingCapacity / relative-unit quirks
+    $healthNotes = @()
+    for ($i = 0; $i -lt $batteries.Count; $i++) {
+        $b = $batteries[$i]
+        $wsI = if ($i -lt $wmiStatus.Count) { $wmiStatus[$i] } else { $ws0 }
+        $wbI = if ($i -lt $win32Bat.Count) { $win32Bat[$i] } else { $wb0 }
+        $remI = if ($wsI -and $wsI.RemainingCapacity -gt 0) { [int64]$wsI.RemainingCapacity } else { $null }
+        $chgI = if ($wbI -and $null -ne $wbI.EstimatedChargeRemaining) { [int]$wbI.EstimatedChargeRemaining } else { $chargePct }
 
-    $chargePct = if ($wb0) { [int]$wb0.EstimatedChargeRemaining } else { $null }
-    $acOnline = if ($ws0) { [bool]$ws0.PowerOnline } elseif ($wb0) { ($wb0.BatteryStatus -in @(2, 6, 7, 8, 9)) } else { $null }
-    $charging = if ($ws0) { [bool]$ws0.Charging } else { $false }
-    $discharging = if ($ws0) { [bool]$ws0.Discharging } else { $false }
-    $voltageMv = if ($ws0 -and $ws0.Voltage -gt 0) { [int]$ws0.Voltage } elseif ($wb0 -and $wb0.DesignVoltage -gt 0) { [int]$wb0.DesignVoltage } else { $null }
-    $chargeRateMw = if ($ws0 -and $ws0.Charging) { [int]$ws0.ChargeRate } elseif ($ws0 -and $ws0.Discharging) { -[int]$ws0.DischargeRate } else { 0 }
+        $resH = Resolve-BatteryHealthPercent -DesignCapacityMWh $b.DesignCapacityMWh -FullChargeMWh $b.FullChargeMWh -RemainingCapacityMWh $remI -CurrentChargePercent $chgI
+        # If XML FullCharge matched RemainingCapacity, try WMI BatteryFullChargedCapacity if larger
+        if ($null -eq $resH.HealthPercent -and $i -lt $wmiFull.Count -and $wmiFull[$i].FullChargedCapacity -gt $b.FullChargeMWh) {
+            $b.FullChargeMWh = [int64]$wmiFull[$i].FullChargedCapacity
+            $resH = Resolve-BatteryHealthPercent -DesignCapacityMWh $b.DesignCapacityMWh -FullChargeMWh $b.FullChargeMWh -RemainingCapacityMWh $remI -CurrentChargePercent $chgI
+        }
+        $b.HealthPercent = $resH.HealthPercent
+        $b.WearPercent   = $resH.WearPercent
+        if (-not [string]::IsNullOrWhiteSpace($resH.Note) -and $healthNotes -notcontains $resH.Note) {
+            $healthNotes += $resH.Note
+        }
+    }
+    $healthNoteStr = ($healthNotes -join '; ')
 
     # Analyze load stability from CPU stress samples
     $acFlickerDetected = $false
@@ -169,6 +223,7 @@ function Get-BatteryDiagnostics {
         BatteryCount         = $batteries.Count
         Condition            = $condition
         OverallHealthPercent = $overallHealth
+        HealthNote           = $healthNoteStr
         MaxCycleCount        = $maxCycles
         CurrentChargePercent = $chargePct
         AcOnline             = $acOnline
