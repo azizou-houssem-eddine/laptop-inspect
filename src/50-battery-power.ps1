@@ -55,7 +55,7 @@ function Get-BatteryDiagnostics {
                 if ($null -eq $xb) { continue }
                 $design = if ($xb.DesignCapacity -match '^\d+$') { [int64]$xb.DesignCapacity } else { 0L }
                 $full   = if ($xb.FullChargeCapacity -match '^\d+$') { [int64]$xb.FullChargeCapacity } else { 0L }
-                $cycles = if ($xb.CycleCount -match '^\d+$') { [int]$xb.CycleCount } else { $null }
+                $cycles = if ($xb.CycleCount -match '^\d+$' -and [int]$xb.CycleCount -gt 0) { [int]$xb.CycleCount } else { $null }
 
                 $healthPct = if ($design -gt 0 -and $full -gt 0) {
                     [Math]::Round([Math]::Min(100.0, ($full / [double]$design) * 100.0), 1)
@@ -84,9 +84,9 @@ function Get-BatteryDiagnostics {
     }
 
     # WMI fallback or enrichment for CycleCount / StaticData / Live Status
-    $wmiStatic = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStaticData')
-    $wmiFull   = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryFullChargedCapacity')
-    $wmiCycles = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryCycleCount')
+    $wmiStatic = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStaticData' | Sort-Object InstanceName)
+    $wmiFull   = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryFullChargedCapacity' | Sort-Object InstanceName)
+    $wmiCycles = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryCycleCount' | Sort-Object InstanceName)
     $wmiStatus = @(Invoke-SafeCim -Namespace 'root\wmi' -ClassName 'BatteryStatus' | Sort-Object InstanceName)
     $win32Bat  = @(Invoke-SafeCim -ClassName 'Win32_Battery' | Sort-Object DeviceID)
 
@@ -111,7 +111,7 @@ function Get-BatteryDiagnostics {
 
             $design = if ($st -and $st.DesignedCapacity -gt 0) { [int64]$st.DesignedCapacity } elseif ($wb -and $wb.DesignCapacity -gt 0) { [int64]$wb.DesignCapacity } else { 0L }
             $full   = if ($fc -and $fc.FullChargedCapacity -gt 0) { [int64]$fc.FullChargedCapacity } elseif ($wb -and $wb.FullChargeCapacity -gt 0) { [int64]$wb.FullChargeCapacity } else { 0L }
-            $cycles = if ($cc -and $null -ne $cc.CycleCount) { [int]$cc.CycleCount } else { $null }
+            $cycles = if ($cc -and $null -ne $cc.CycleCount -and [int]$cc.CycleCount -gt 0) { [int]$cc.CycleCount } else { $null }
 
             $batteries += [PSCustomObject]@{
                 Id                 = if ($wb) { [string]$wb.DeviceID } else { "BAT$i" }
