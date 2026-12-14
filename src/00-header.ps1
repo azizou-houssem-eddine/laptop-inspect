@@ -28,13 +28,15 @@ param(
     [ValidateSet('everyday', 'light', 'heavy')][string]$BatteryTestMode = 'everyday',
     [int]$BatteryCutoffPct = 10,
     [switch]$BatteryTestOnly,
+    [int]$ThermalSoakSeconds = 0,
+    [switch]$ThermalStressOnly,
     [string]$CleanupTempPath = ''
 )
 
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.3.3'
+$script:ToolVersion = '1.4.0'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -54,6 +56,8 @@ if ($env:LI_BAT_ONLY -eq '1') { $BatteryTestOnly = $true }
 if ($env:LI_BAT_MINUTES -match '^-?\d+$') { $BatteryTestMinutes = [int]$env:LI_BAT_MINUTES }
 if ($env:LI_BAT_MODE -match '^(everyday|light|heavy)$') { $BatteryTestMode = $env:LI_BAT_MODE.ToLowerInvariant() }
 if ($env:LI_BAT_CUTOFF -match '^\d+$') { $BatteryCutoffPct = [int]$env:LI_BAT_CUTOFF }
+if ($env:LI_THERMAL_ONLY -eq '1') { $ThermalStressOnly = $true }
+if ($env:LI_THERMAL_SECONDS -match '^\d+$') { $ThermalSoakSeconds = [int]$env:LI_THERMAL_SECONDS }
 if (-not [string]::IsNullOrWhiteSpace($env:LI_INSTALL)) {
     $rawInst = $env:LI_INSTALL.Trim()
     if ($rawInst -match '^(essentials|office|tech|dev)$' -and [string]::IsNullOrWhiteSpace($InstallPreset)) {
@@ -74,6 +78,8 @@ if ($BatteryTestMinutes -lt -1) { $BatteryTestMinutes = -1 }
 if ($BatteryTestMinutes -gt 240) { $BatteryTestMinutes = 240 }
 if ($BatteryCutoffPct -lt 5) { $BatteryCutoffPct = 5 }
 if ($BatteryCutoffPct -gt 50) { $BatteryCutoffPct = 50 }
+if ($ThermalSoakSeconds -lt 0) { $ThermalSoakSeconds = 0 }
+if ($ThermalSoakSeconds -gt 600) { $ThermalSoakSeconds = 600 }
 
 function Test-IsAdmin {
     try {
@@ -189,6 +195,8 @@ function Request-OptionalElevation {
         [string]$BatModeFlag = 'everyday',
         [int]$BatCutoffFlag = 10,
         [switch]$BatOnlyFlag,
+        [int]$ThermalSecFlag = 0,
+        [switch]$ThermalOnlyFlag,
         [switch]$ForceElevate
     )
     if (Test-IsAdmin) { return $false }
@@ -244,6 +252,8 @@ function Request-OptionalElevation {
     if ($BatModeFlag -and $BatModeFlag -ne 'everyday') { $argParts += ('-BatteryTestMode {0}' -f $BatModeFlag) }
     if ($BatCutoffFlag -ne 10) { $argParts += ('-BatteryCutoffPct {0}' -f $BatCutoffFlag) }
     if ($BatOnlyFlag) { $argParts += '-BatteryTestOnly' }
+    if ($ThermalSecFlag -gt 0) { $argParts += ('-ThermalSoakSeconds {0}' -f $ThermalSecFlag) }
+    if ($ThermalOnlyFlag) { $argParts += '-ThermalStressOnly' }
     if (-not [string]::IsNullOrWhiteSpace($TargetOutDir)) { $argParts += ('-OutDir "{0}"' -f $TargetOutDir) }
     if (-not [string]::IsNullOrWhiteSpace($tempPath)) { $argParts += ('-CleanupTempPath "{0}"' -f $tempPath) }
 

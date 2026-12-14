@@ -123,6 +123,22 @@ function Start-ReportHttpServer {
     $batDrainAsync = $null
     $batDrainRunspace = $null
 
+    $thermalState = [hashtable]::Synchronized(@{
+        Running          = $false
+        State            = 'Idle'
+        TargetSeconds    = 60
+        ElapsedSeconds   = 0
+        RemainingSeconds = 0
+        CancelRequested  = $false
+        IdleTempC        = $null
+        CurrentSample    = $null
+        Summary          = $null
+        Samples          = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    })
+    $thermalBg = $null
+    $thermalAsync = $null
+    $thermalRunspace = $null
+
     try {
         if (-not $NoLaunchBrowser) {
             Write-Host ("[+] Interactive Report Server running at {0}" -f $prefix) -ForegroundColor Green
@@ -153,6 +169,14 @@ function Start-ReportHttpServer {
                 $batDrainBg = $null
                 $batDrainAsync = $null
                 $batDrainRunspace = $null
+            }
+            if ($thermalBg -and $thermalAsync -and $thermalAsync.IsCompleted) {
+                try { $thermalBg.EndInvoke($thermalAsync) | Out-Null } catch {}
+                try { $thermalBg.Dispose() } catch {}
+                try { $thermalRunspace.Close(); $thermalRunspace.Dispose() } catch {}
+                $thermalBg = $null
+                $thermalAsync = $null
+                $thermalRunspace = $null
             }
             try {
                 if (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
@@ -333,17 +357,81 @@ function Start-ReportHttpServer {
                 } elseif ($method -eq 'POST' -and $path -eq '/api/battery-test/stop') {
                     $batDrainState.CancelRequested = $true
                     Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
+                } elseif ($method -eq 'GET' -and $path -eq '/api/thermal-test/status') {
+                    $tSnap = [PSCustomObject]@{
+                        Running          = [bool]$thermalState.Running
+                        State            = [string]$thermalState.State
+                        TargetSeconds    = [int]$thermalState.TargetSeconds
+                        ElapsedSeconds   = [int]$thermalState.ElapsedSeconds
+                        RemainingSeconds = [int]$thermalState.RemainingSeconds
+                        IdleTempC        = $thermalState.IdleTempC
+                        CurrentSample    = $thermalState.CurrentSample
+                        Summary          = $thermalState.Summary
+                        Samples          = @($thermalState.Samples.ToArray())
+                    } | ConvertTo-Json -Depth 6 -Compress
+                    Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body $tSnap
+                } elseif ($method -eq 'POST' -and $path -eq '/api/thermal-test/start') {
+                    if ($thermalState.Running) {
+                        Send-HttpResponse -Context $ctx -StatusCode 409 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"A thermal stress test is already running."}'
+                        continue
+                    }
+                    $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                    $body = $sr.ReadToEnd()
+                    $sr.Dispose()
+                    $reqObj = $null
+                    try { $reqObj = $body | ConvertFrom-Json } catch {}
+                    if ($null -eq $reqObj) {
+                        Send-HttpResponse -Context $ctx -StatusCode 400 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"Invalid JSON payload"}'
+                        continue
+                    }
+                    $tSecs = if ($null -ne $reqObj.seconds) { [int]$reqObj.seconds } else { 60 }
+                    if ($tSecs -lt 10 -or $tSecs -gt 600) {
+                        Send-HttpResponse -Context $ctx -StatusCode 400 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"Invalid thermal soak duration (seconds must be 10..600)."}'
+                        continue
+                    }
+
+                    $nvP = if ($ReportData.Gpu -and $ReportData.Gpu.NvidiaSmiPath) { [string]$ReportData.Gpu.NvidiaSmiPath } else { '' }
+                    $thermalState.Running = $true
+                    $thermalState.State = 'Starting'
+                    $thermalState.CancelRequested = $false
+
+                    $issT = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+                    foreach ($fnName in @('Invoke-SafeCim','Get-CpuTempCelsius','Get-NvidiaTelemetryQuick','Get-BatteryLiveSample','Set-BatteryTestKeepAwake','Get-ThermalSoakSample','Measure-ThermalSoakSummary','Invoke-HeavyThermalStressTest')) {
+                        $fnDef = (Get-Command -Name $fnName -ErrorAction Stop).Definition
+                        $issT.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnDef)))
+                    }
+                    $thermalRunspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($issT)
+                    $thermalRunspace.Open()
+                    $thermalBg = [PowerShell]::Create()
+                    $thermalBg.Runspace = $thermalRunspace
+                    [void]$thermalBg.AddScript({
+                        param($Secs, $NvPath, $SharedState)
+                        Invoke-HeavyThermalStressTest -Seconds $Secs -NvidiaSmiPath $NvPath -ProgressState $SharedState | Out-Null
+                    }).AddArgument($tSecs).AddArgument($nvP).AddArgument($thermalState)
+                    $thermalAsync = $thermalBg.BeginInvoke()
+
+                    Send-HttpResponse -Context $ctx -StatusCode 202 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
+                } elseif ($method -eq 'POST' -and $path -eq '/api/thermal-test/stop') {
+                    $thermalState.CancelRequested = $true
+                    Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
                 } elseif ($method -eq 'POST' -and $path -eq '/api/save') {
                     $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
                     $body = $sr.ReadToEnd()
                     $sr.Dispose()
                     if ([string]::IsNullOrWhiteSpace($body)) { $body = '{}' }
                     $currentManualJson = $body
+                    $reScore = $false
                     if ($null -ne $batDrainState.Summary) {
                         $ReportData | Add-Member -NotePropertyName BatteryDrain -NotePropertyValue $batDrainState.Summary -Force
                         $ReportData | Add-Member -NotePropertyName BatteryDrainSamples -NotePropertyValue @($batDrainState.Samples.ToArray()) -Force
-                        $ReportData.Scoring = Get-BuyerVerdict -ReportData $ReportData
+                        $reScore = $true
                     }
+                    if ($null -ne $thermalState.Summary) {
+                        $ReportData | Add-Member -NotePropertyName ThermalSoak -NotePropertyValue $thermalState.Summary -Force
+                        $ReportData | Add-Member -NotePropertyName ThermalSoakSamples -NotePropertyValue @($thermalState.Samples.ToArray()) -Force
+                        $reScore = $true
+                    }
+                    if ($reScore) { $ReportData.Scoring = Get-BuyerVerdict -ReportData $ReportData }
                     $offlineHtml = Build-ReportHtml -ReportData $ReportData -ManualStateJson $currentManualJson -ServerMode $false
                     Write-AtomicTextFile -Path $ReportPath -Content $offlineHtml
                     $ack = (@{ ok = $true; path = $ReportPath } | ConvertTo-Json -Compress)
@@ -392,6 +480,14 @@ function Start-ReportHttpServer {
         if ($batDrainRunspace) {
             try { $batDrainRunspace.Close(); $batDrainRunspace.Dispose() } catch {}
         }
+        if ($thermalBg) {
+            $thermalState.CancelRequested = $true
+            try { $thermalBg.Stop() } catch {}
+            try { $thermalBg.Dispose() } catch {}
+        }
+        if ($thermalRunspace) {
+            try { $thermalRunspace.Close(); $thermalRunspace.Dispose() } catch {}
+        }
         try { if ($listener.IsListening) { $listener.Stop() } } catch {}
         try { $listener.Close() } catch {}
     }
@@ -422,6 +518,8 @@ function Invoke-LaptopInspect {
             $DryRun -or
             $BatteryTestOnly -or
             ($BatteryTestMinutes -ne 0) -or
+            $ThermalStressOnly -or
+            ($ThermalSoakSeconds -gt 0) -or
             -not [string]::IsNullOrWhiteSpace($InstallPreset) -or
             ($InstallApps -and $InstallApps.Count -gt 0) -or
             ($PSBoundParameters.ContainsKey('StressSeconds'))
@@ -446,6 +544,9 @@ function Invoke-LaptopInspect {
                     }
                     'BatteryTui' {
                         Invoke-TuiBatteryDrainMenu
+                    }
+                    'ThermalTui' {
+                        Invoke-TuiThermalStressMenu
                     }
                     'FullAudit' {
                         break
@@ -490,9 +591,27 @@ function Invoke-LaptopInspect {
             -BatMinutesFlag $BatteryTestMinutes `
             -BatModeFlag $BatteryTestMode `
             -BatCutoffFlag $BatteryCutoffPct `
-            -BatOnlyFlag:$BatteryTestOnly
+            -BatOnlyFlag:$BatteryTestOnly `
+            -ThermalSecFlag $ThermalSoakSeconds `
+            -ThermalOnlyFlag:$ThermalStressOnly
         if ($elevatedStarted) {
             Write-Host "  [+] Elevated session started in new window. Exiting non-admin parent." -ForegroundColor Green
+            return
+        }
+
+        if ($ThermalStressOnly) {
+            $tSecs = if ($ThermalSoakSeconds -ge 10) { $ThermalSoakSeconds } else { 60 }
+            Show-TuiHeader -IsAdmin $isAdmin -Subtitle ("Heavy Thermal Stress Test ({0}s All-Core CPU+RAM Soak)" -f $tSecs)
+            $tSum = Invoke-HeavyThermalStressTest -Seconds $tSecs -ConsoleLive
+            Write-Host ""
+            Write-Host "  === Heavy Thermal Soak Summary ===" -ForegroundColor Cyan
+            Write-Host ("  Status       : {0} ({1})" -f $tSum.Status, $tSum.StopReason)
+            Write-Host ("  Verification : {0} | Elapsed: {1}s ({2} samples)" -f $(if ($tSum.VerificationPassed) { 'PASS' } else { 'FAIL' }), $tSum.ElapsedSeconds, $tSum.SampleCount)
+            Write-Host ("  CPU Temps    : Idle {0} -> Peak {1} | Steady: {2}" -f $(if ($null -ne $tSum.IdleTempC) { "$($tSum.IdleTempC)C" } else { 'N/A' }), $(if ($null -ne $tSum.PeakTempC) { "$($tSum.PeakTempC)C" } else { 'N/A' }), $(if ($null -ne $tSum.SteadyStateTempC) { "$($tSum.SteadyStateTempC)C" } else { 'N/A' }))
+            Write-Host ("  CPU Clock %  : Peak {0}% -> Steady {1}% (Drop {2}%)" -f $(if ($null -ne $tSum.PeakClockPerfPct) { $tSum.PeakClockPerfPct } else { 'N/A' }), $(if ($null -ne $tSum.SteadyClockPerfPct) { $tSum.SteadyClockPerfPct } else { 'N/A' }), $tSum.ClockDropPct)
+            if ($tSum.ThrottlingDetected) {
+                Write-Host ("  [!] THROTTLING: {0}" -f $tSum.ThrottleReason) -ForegroundColor Yellow
+            }
             return
         }
 
@@ -602,6 +721,13 @@ function Invoke-LaptopInspect {
             $batDrainResult = Invoke-TimedBatteryDrainTest -Minutes $BatteryTestMinutes -CutoffPct $BatteryCutoffPct -LoadMode $BatteryTestMode -ConsoleLive
         }
 
+        $thermalSoakResult = $null
+        if ($ThermalSoakSeconds -ge 10) {
+            Write-Host ""
+            Write-Host ("  [+] Running Heavy Thermal Stress Soak ({0}s)..." -f $ThermalSoakSeconds) -ForegroundColor Cyan
+            $thermalSoakResult = Invoke-HeavyThermalStressTest -Seconds $ThermalSoakSeconds -NvidiaSmiPath $nvPath -ConsoleLive
+        }
+
         $reportObj = [PSCustomObject]@{
             Meta = [PSCustomObject]@{
                 ToolName        = $script:ToolName
@@ -622,6 +748,7 @@ function Invoke-LaptopInspect {
             Battery              = $batInfo
             PreviousBatteryCrash = $prevBatCrash
             BatteryDrain         = $batDrainResult
+            ThermalSoak          = $thermalSoakResult
             Peripherals          = $periphInfo
             InitialPorts         = $portSnap
             Installer            = [PSCustomObject]@{

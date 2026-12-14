@@ -186,6 +186,21 @@ function Get-BuyerVerdict {
         }
     }
 
+    # 6c. Heavy Thermal Soak Rules
+    if ($ReportData.PSObject.Properties.Name -contains 'ThermalSoak' -and $null -ne $ReportData.ThermalSoak) {
+        $ts = $ReportData.ThermalSoak
+        if (-not $ts.VerificationPassed) {
+            $score -= 40
+            $criticalFlags += 'CPU calculation checksum FAILED under heavy thermal soak'
+            $deductions += '-40: Thermal soak calculation failure'
+        }
+        if ($ts.ThrottlingDetected) {
+            $score -= 15
+            $warnings += ("Sustained thermal throttling under heavy soak ({0})" -f $ts.ThrottleReason)
+            $deductions += '-15: Sustained heavy thermal throttling'
+        }
+    }
+
     # 7. Device Manager Errors
     if ($per -and $per.DeviceErrors) {
         $actErrs = @($per.DeviceErrors | Where-Object { -not $_.IsDisabled })

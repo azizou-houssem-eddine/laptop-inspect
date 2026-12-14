@@ -36,18 +36,19 @@ $env:LI_QUICK='1'; $env:LI_NO_BROWSER='1'; irm https://is.gd/lapcheck | iex
 $env:LI_INSTALL='essentials'; $env:LI_INSTALL_ONLY='1'; irm https://is.gd/lapcheck | iex
 ```
 
-Supported environment overrides: `LI_QUICK=1`, `LI_SKIP_STRESS=1`, `LI_STRESS_SECONDS=10`, `LI_NO_ELEVATE=1`, `LI_NO_BROWSER=1`, `LI_NO_SERVER=1`, `LI_JSON_ONLY=1`, `LI_OUTDIR="C:\Reports"`, `LI_INSTALL=<preset|comma-list>`, `LI_INSTALL_ONLY=1`, `LI_UPGRADE_ALL=1`, `LI_DRY_RUN=1`, `LI_MENU=1`, `LI_NO_MENU=1`, `LI_BAT_MINUTES=15`, `LI_BAT_MODE=everyday`, `LI_BAT_CUTOFF=10`, `LI_BAT_ONLY=1`.
+Supported environment overrides: `LI_QUICK=1`, `LI_SKIP_STRESS=1`, `LI_STRESS_SECONDS=10`, `LI_NO_ELEVATE=1`, `LI_NO_BROWSER=1`, `LI_NO_SERVER=1`, `LI_JSON_ONLY=1`, `LI_OUTDIR="C:\Reports"`, `LI_INSTALL=<preset|comma-list>`, `LI_INSTALL_ONLY=1`, `LI_UPGRADE_ALL=1`, `LI_DRY_RUN=1`, `LI_MENU=1`, `LI_NO_MENU=1`, `LI_BAT_MINUTES=15`, `LI_BAT_MODE=everyday`, `LI_BAT_CUTOFF=10`, `LI_BAT_ONLY=1`, `LI_THERMAL_SECONDS=60`, `LI_THERMAL_ONLY=1`.
 
 ### Interactive Terminal UI (TUI)
-Running `irm is.gd/lapcheck | iex` in an interactive PowerShell window launches a clean arrow-key menu (`Up`/`Down` + `Enter` or hotkeys `1-7`, `E`, `0`) with:
+Running `irm is.gd/lapcheck | iex` in an interactive PowerShell window launches a clean arrow-key menu (`Up`/`Down` + `Enter` or hotkeys `1-8`, `E`, `0`) with:
 - **Live 9-Step Progress Table:** Replaces noisy logs with `[ PASS ]` / `[ WARN ]` / `[ FAIL ]` / `[ N/A  ]` status tags and per-step timing.
 - **Boxed Executive Buyer Scorecard:** Displays an ASCII health gauge, 8-point Corporate Lock matrix, and hardware summary right inside the console.
 - **Interactive App Picker (`[4]`):** Browse and toggle any of the 39 apps with `Spacebar` + `Enter` to install silently with zero prompts.
 - **Timed Battery Endurance (`[7]`):** Run real unplugged discharge tests (`5m..60m` or full drain to `10%` cutoff) under **Everyday Use** load with a live countdown clock.
+- **Heavy Thermal Stress Soak (`[8]`):** Run sustained `60s..300s` all-core CPU+RAM heat soaks past PL2 turbo with live CPU/GPU temperatures, clock % drop, and throttling telemetry.
 
 ### Offline USB Usage
 
-1. Download `LaptopInspect-v1.3.3.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
+1. Download `LaptopInspect-v1.4.0.zip` from [Releases](https://github.com/azizou-houssem-eddine/laptop-inspect/releases).
 2. Extract to a USB flash drive.
 3. Double-click `RUN.bat` (auto-requests Admin elevation) or run `.\inspect.ps1` in PowerShell.
 
@@ -121,6 +122,8 @@ Available via TUI `[7]`, Browser **Section 5**, or CLI (`-BatteryTestOnly -Batte
 | `-BatteryTestMode <m>` | Load profile: `everyday` (default), `light`, or `heavy` |
 | `-BatteryCutoffPct <5..50>` | Safety cutoff percentage to stop drain cleanly (default `10`) |
 | `-BatteryTestOnly` | Runs the timed battery endurance test without full audit |
+| `-ThermalSoakSeconds <10..600>` | Runs sustained heavy all-core CPU+RAM thermal soak with live telemetry |
+| `-ThermalStressOnly` | Runs the heavy thermal soak test standalone without full audit |
 
 ---
 

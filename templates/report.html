@@ -256,6 +256,7 @@ input[type="text"], input[type="number"], select, textarea {
     <div class="btn-row">
       <button class="btn btn-primary btn-sm" onclick="scrollToWizard()">Start Guided Tests</button>
       <button class="btn btn-sm" onclick="scrollToBatteryTest()">Battery Timer</button>
+      <button class="btn btn-sm" onclick="scrollToThermalTest()">Thermal Soak</button>
       <button class="btn btn-sm" onclick="scrollToInstaller()">Silent App Installer</button>
       <button class="btn btn-pass btn-sm" id="btn-save-report" onclick="saveCompletedReport()">Save Completed Report</button>
       <button class="btn btn-sm" onclick="window.print()">Print / Save PDF</button>
@@ -683,6 +684,60 @@ input[type="text"], input[type="number"], select, textarea {
       <canvas id="bat-chart" class="test-canvas" style="height:210px; max-width:100%;" width="820" height="210"></canvas>
     </div>
   </div>
+
+  <!-- Section 6: Heavy Thermal Stress & Telemetry Soak -->
+  <div class="card" id="thermal-test-card">
+    <h2>
+      <span>6. Heavy Thermal Stress Test &amp; Live Telemetry Soak</span>
+      <span class="badge b-info" id="therm-badge">Ready</span>
+    </h2>
+    <p class="no-print" style="margin:0 0 10px 0; color:var(--muted);">
+      Saturates laptop heatsinks past the 10s PL2 turbo window using sustained 100% all-core verified SHA-256 + FP math + 8 MB/thread RAM bandwidth while plotting live CPU/GPU temperatures and clock % drop.
+    </p>
+    <div class="form-grid no-print">
+      <label class="field">Soak Duration
+        <select id="therm-sec-preset" onchange="onThermPresetChange(this.value)">
+          <option value="60" selected>60 sec (1 min - Quick Saturation)</option>
+          <option value="180">180 sec (3 min - Steady-State Soak)</option>
+          <option value="300">300 sec (5 min - Extended VRM Soak)</option>
+          <option value="custom">Custom Seconds (10..600s)...</option>
+        </select>
+      </label>
+      <label class="field" id="therm-custom-wrap" style="display:none;">Custom Seconds
+        <input type="number" id="therm-custom-secs" min="10" max="600" value="120">
+      </label>
+    </div>
+    <div class="btn-row no-print" style="margin-top:10px; align-items:center;">
+      <button class="btn btn-primary btn-sm" id="btn-therm-start" onclick="startThermalSoakTest()">Start Heavy Thermal Soak</button>
+      <button class="btn btn-fail btn-sm" id="btn-therm-stop" style="display:none;" onclick="stopThermalSoakTest()">Stop Early</button>
+      <button class="btn btn-sm" onclick="copyThermalOneLiner()">Copy PS Soak Command</button>
+    </div>
+    <div id="therm-offline-note" class="alert alert-info no-print" style="display:none; margin-top:10px;">
+      Opened offline via <code>file://</code>. Live background thermal soak requires running via the script server, or click <strong>Copy PS Soak Command</strong>.
+    </div>
+    <div id="therm-live-wrap" style="display:none; margin-top:12px;">
+      <div class="grid-4" style="margin-bottom:10px;">
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>Timer</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-timer-val">--:--</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>CPU Temp</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-cpu-val">-- C</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>CPU Clock %</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-clk-val">--%</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>dGPU Temp / Power</span></div>
+          <div style="font-size:15px; font-weight:700;" id="therm-gpu-val">N/A</div>
+        </div>
+      </div>
+      <div id="therm-summary-line" class="kpi-sub" style="margin-bottom:8px;"></div>
+      <canvas id="therm-chart" class="test-canvas" style="height:210px; max-width:100%;" width="820" height="210"></canvas>
+    </div>
+  </div>
 </div>
 
 <!-- Fullscreen Screen Inspection Overlay -->
@@ -1073,6 +1128,7 @@ input[type="text"], input[type="number"], select, textarea {
   window.prevStep = function () { window.goToStep((currentStepIdx - 1 + STEPS.length) % STEPS.length); };
   window.scrollToWizard = function () { document.getElementById('wizard-card').scrollIntoView({ behavior: 'smooth' }); };
   window.scrollToBatteryTest = function () { document.getElementById('battery-test-card').scrollIntoView({ behavior: 'smooth' }); };
+  window.scrollToThermalTest = function () { document.getElementById('thermal-test-card').scrollIntoView({ behavior: 'smooth' }); };
   window.scrollToInstaller = function () { document.getElementById('installer-card').scrollIntoView({ behavior: 'smooth' }); };
 
   window.setStepResult = function (val) {
@@ -2244,6 +2300,212 @@ input[type="text"], input[type="number"], select, textarea {
     }
   }
 
+  // ---- Section 6: Heavy Thermal Stress & Telemetry Soak ----
+  var thermPollTimer = null;
+
+  window.onThermPresetChange = function (val) {
+    document.getElementById('therm-custom-wrap').style.display = (val === 'custom') ? 'flex' : 'none';
+  };
+
+  function getChosenThermSecs() {
+    var p = document.getElementById('therm-sec-preset').value;
+    var s = (p === 'custom') ? (parseInt(document.getElementById('therm-custom-secs').value, 10) || 120) : parseInt(p, 10);
+    if (s < 10) s = 10;
+    if (s > 600) s = 600;
+    return s;
+  }
+
+  window.copyThermalOneLiner = function () {
+    var s = getChosenThermSecs();
+    var cmd = "$env:LI_THERMAL_SECONDS='" + s + "'; $env:LI_THERMAL_ONLY='1'; irm is.gd/lapcheck | iex";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(cmd).then(function () { showToast('Copied PowerShell thermal soak command'); });
+    } else {
+      window.prompt('Copy PowerShell thermal soak command:', cmd);
+    }
+  };
+
+  function drawThermalChart(samples) {
+    var c = document.getElementById('therm-chart');
+    if (!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width, H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, W, H);
+
+    var padL = 46, padR = 52, padT = 18, padB = 26;
+    var pw = W - padL - padR, ph = H - padT - padB;
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.font = '11px monospace';
+    ctx.fillStyle = '#94a3b8';
+    for (var g = 0; g <= 4; g++) {
+      var gy = padT + (ph * g / 4);
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(W - padR, gy); ctx.stroke();
+      ctx.fillText((120 - g * 25) + 'C', 6, gy + 4);
+    }
+
+    var arr = toArr(samples);
+    if (arr.length < 2) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText('Collecting live thermal telemetry samples...', padL + 16, padT + 40);
+      return;
+    }
+
+    var maxT = Math.max(1, Number(arr[arr.length - 1].ElapsedSec || 1));
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    var startedCpu = false;
+    for (var i = 0; i < arr.length; i++) {
+      var ct = arr[i].CpuTempC;
+      if (ct === null || ct === undefined) continue;
+      var x = padL + (Number(arr[i].ElapsedSec || 0) / maxT) * pw;
+      var y = padT + ph - (Math.max(20, Math.min(120, Number(ct))) - 20) / 100 * ph;
+      if (!startedCpu) { ctx.moveTo(x, y); startedCpu = true; } else ctx.lineTo(x, y);
+    }
+    if (startedCpu) ctx.stroke();
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    var startedClk = false;
+    for (var j = 0; j < arr.length; j++) {
+      var ck = arr[j].ClockPerfPct;
+      if (ck === null || ck === undefined) continue;
+      var cx = padL + (Number(arr[j].ElapsedSec || 0) / maxT) * pw;
+      var cy = padT + ph - (Math.max(0, Math.min(160, Number(ck))) / 160) * ph;
+      if (!startedClk) { ctx.moveTo(cx, cy); startedClk = true; } else ctx.lineTo(cx, cy);
+    }
+    if (startedClk) ctx.stroke();
+
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    var startedGpu = false;
+    for (var k = 0; k < arr.length; k++) {
+      var gt = arr[k].GpuTempC;
+      if (gt === null || gt === undefined) continue;
+      var gx = padL + (Number(arr[k].ElapsedSec || 0) / maxT) * pw;
+      var gpy = padT + ph - (Math.max(20, Math.min(120, Number(gt))) - 20) / 100 * ph;
+      if (!startedGpu) { ctx.moveTo(gx, gpy); startedGpu = true; } else ctx.lineTo(gx, gpy);
+    }
+    if (startedGpu) ctx.stroke();
+
+    ctx.fillStyle = '#ef4444'; ctx.fillText('Red: CPU Temp (C)', padL + 8, H - 8);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('Blue: Clock % (0-160%)', padL + 145, H - 8);
+    ctx.fillStyle = '#22c55e'; ctx.fillText('Green: dGPU Temp (C)', padL + 315, H - 8);
+  }
+
+  function renderThermalSoakState(st) {
+    var wrap = document.getElementById('therm-live-wrap');
+    if (wrap && (st.Running || st.Summary || toArr(st.Samples).length > 0)) wrap.style.display = 'block';
+
+    var badge = document.getElementById('therm-badge');
+    if (badge) {
+      if (st.Running) {
+        badge.className = 'badge b-info';
+        badge.textContent = 'Soaking (' + (st.TargetSeconds || 60) + 's)';
+      } else if (st.Summary) {
+        var sc = st.Summary.Status === 'FAIL' ? 'b-fail' : (st.Summary.Status === 'WARN' ? 'b-warn' : (st.Summary.Status === 'PASS' ? 'b-pass' : 'b-unavail'));
+        badge.className = 'badge ' + sc;
+        badge.textContent = st.Summary.Status + ' (' + (st.Summary.StopReason || st.State) + ')';
+      }
+    }
+
+    var remTxt = st.Running ? fmtSecClock(st.RemainingSeconds) : ('Done (' + fmtSecClock(st.ElapsedSeconds || 0) + ')');
+    document.getElementById('therm-timer-val').textContent = remTxt;
+
+    var cur = st.CurrentSample || (toArr(st.Samples).length ? toArr(st.Samples)[toArr(st.Samples).length - 1] : null);
+    if (cur) {
+      document.getElementById('therm-cpu-val').textContent = (cur.CpuTempC !== null && cur.CpuTempC !== undefined) ? (cur.CpuTempC + ' C') : 'N/A';
+      document.getElementById('therm-clk-val').textContent = (cur.ClockPerfPct !== null && cur.ClockPerfPct !== undefined) ? (cur.ClockPerfPct + '%') : 'N/A';
+      document.getElementById('therm-gpu-val').textContent = (cur.GpuTempC !== null && cur.GpuTempC !== undefined)
+        ? (cur.GpuTempC + ' C' + (cur.GpuPowerW ? ' / ' + cur.GpuPowerW + ' W' : ''))
+        : 'N/A';
+    }
+
+    var sumLine = document.getElementById('therm-summary-line');
+    if (st.Summary && sumLine) {
+      var sm = st.Summary;
+      sumLine.textContent = 'Verify: ' + (sm.VerificationPassed ? 'PASS' : 'FAIL') +
+        ' | CPU Peak: ' + (sm.PeakTempC !== null && sm.PeakTempC !== undefined ? sm.PeakTempC + ' C' : 'N/A') +
+        ' (Steady: ' + (sm.SteadyStateTempC !== null && sm.SteadyStateTempC !== undefined ? sm.SteadyStateTempC + ' C' : 'N/A') + ')' +
+        ' | Clock: Peak ' + (sm.PeakClockPerfPct !== null && sm.PeakClockPerfPct !== undefined ? sm.PeakClockPerfPct + '%' : 'N/A') +
+        ' -> Steady ' + (sm.SteadyClockPerfPct !== null && sm.SteadyClockPerfPct !== undefined ? sm.SteadyClockPerfPct + '%' : 'N/A') +
+        ' (Drop ' + (sm.ClockDropPct || 0) + '%)' +
+        (sm.ThrottlingDetected ? (' | THROTTLING: ' + sm.ThrottleReason) : '');
+    } else if (sumLine && st.Running) {
+      sumLine.textContent = 'Running 100% all-core verified SHA-256 + FP + 8MB/thread RAM soak (' + toArr(st.Samples).length + ' samples)...';
+    }
+
+    drawThermalChart(st.Samples || []);
+
+    var startBtn = document.getElementById('btn-therm-start');
+    var stopBtn = document.getElementById('btn-therm-stop');
+    if (st.Running) {
+      startBtn.disabled = true;
+      stopBtn.style.display = 'inline-flex';
+    } else {
+      startBtn.disabled = false;
+      stopBtn.style.display = 'none';
+      if (thermPollTimer) { clearInterval(thermPollTimer); thermPollTimer = null; }
+    }
+  }
+
+  function pollThermalSoakStatus() {
+    fetch('/api/thermal-test/status').then(function (r) { return r.json(); }).then(function (st) {
+      renderThermalSoakState(st);
+    }).catch(function () {});
+  }
+
+  window.startThermalSoakTest = function () {
+    if (window.__LI_SERVER__ !== true) {
+      showToast('Offline HTML cannot run thermal soak. Use Copy PS Soak Command.');
+      return;
+    }
+    var secs = getChosenThermSecs();
+    fetch('/api/thermal-test/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds: secs })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (!res || !res.ok) {
+        showToast((res && res.error) ? res.error : 'Failed to start thermal soak');
+        return;
+      }
+      showToast('Heavy thermal soak started (' + secs + 's)');
+      if (thermPollTimer) clearInterval(thermPollTimer);
+      pollThermalSoakStatus();
+      thermPollTimer = setInterval(pollThermalSoakStatus, 1000);
+    }).catch(function () { showToast('Thermal soak start failed'); });
+  };
+
+  window.stopThermalSoakTest = function () {
+    fetch('/api/thermal-test/stop', { method: 'POST' }).then(function () {
+      showToast('Stopping thermal soak and saving telemetry...');
+    }).catch(function () {});
+  };
+
+  function renderInitialThermalSoak() {
+    if (window.__LI_SERVER__ !== true) {
+      var off = document.getElementById('therm-offline-note');
+      if (off) off.style.display = 'block';
+    }
+    if (reportData.ThermalSoak) {
+      renderThermalSoakState({
+        Running: false,
+        State: reportData.ThermalSoak.Status || 'Completed',
+        TargetSeconds: reportData.ThermalSoak.ElapsedSeconds || 0,
+        ElapsedSeconds: reportData.ThermalSoak.ElapsedSeconds || 0,
+        RemainingSeconds: 0,
+        Summary: reportData.ThermalSoak,
+        Samples: reportData.ThermalSoakSamples || []
+      });
+    }
+  }
+
   // Init
   try {
     var savedTheme = localStorage.getItem('li-theme');
@@ -2260,6 +2522,7 @@ input[type="text"], input[type="number"], select, textarea {
   renderTopAndScoring();
   renderInstallerSection();
   renderInitialBatteryDrain();
+  renderInitialThermalSoak();
 })();
 </script>
 </body>

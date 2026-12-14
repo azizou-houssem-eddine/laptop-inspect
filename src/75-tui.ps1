@@ -538,6 +538,69 @@ function Invoke-TuiBatteryDrainMenu {
     }
 }
 
+function Invoke-TuiThermalStressMenu {
+    if (-not (Test-InteractiveConsole)) { return }
+    $nvPath = if (Get-Command -Name 'Find-NvidiaSmiPath' -ErrorAction SilentlyContinue) { Find-NvidiaSmiPath } else { '' }
+
+    while ($true) {
+        $idleT = Get-CpuTempCelsius
+        $nvNow = Get-NvidiaTelemetryQuick -NvidiaSmiPath $nvPath
+        try { Clear-Host } catch {}
+        Show-TuiHeader -Subtitle 'Heavy Thermal Stress Test & Live Telemetry Soak'
+        $tStr = if ($null -ne $idleT) { "$idleT C" } else { 'UNAVAILABLE (ACPI sensor absent)' }
+        $gStr = if ($nvNow -and $null -ne $nvNow.TempC) { ("  |  dGPU: {0} C ({1} W)" -f $nvNow.TempC, $(if ($null -ne $nvNow.PowerDrawW) { $nvNow.PowerDrawW } else { '?' })) } else { '' }
+        Write-Host ("  Baseline    : CPU {0}{1}  |  Threads: {2}" -f $tStr, $gStr, [Environment]::ProcessorCount) -ForegroundColor White
+        Write-Host '  Workload    : 100% All-Core Verified SHA-256 + FP Math + 8MB/Thread RAM Bandwidth' -ForegroundColor Gray
+        Write-Host ''
+        Write-Host '  SELECT SOAK DURATION:' -ForegroundColor Cyan
+        Write-Host '    [1]  60 sec (1 min)  - Quick Thermal Saturation Check (Past PL2 Turbo)' -ForegroundColor White
+        Write-Host '    [2] 180 sec (3 min)  - Standard Heatsink & Fan Steady-State Soak' -ForegroundColor White
+        Write-Host '    [3] 300 sec (5 min)  - Heavy Extended Thermal & VRM Soak' -ForegroundColor White
+        Write-Host '    [4] Custom Seconds (10..600s)' -ForegroundColor White
+        Write-Host '    [B] Back to Main Menu' -ForegroundColor Yellow
+        Write-Host ''
+        Write-Host '  Select option [1-4, B]: ' -NoNewline -ForegroundColor Cyan
+
+        $k = [Console]::ReadKey($true)
+        $ch = $k.KeyChar.ToString().ToUpperInvariant()
+        Write-Host $ch
+
+        if ($ch -eq 'B' -or $k.Key -eq [ConsoleKey]::Escape) { return }
+
+        $secs = 0
+        switch ($ch) {
+            '1' { $secs = 60 }
+            '2' { $secs = 180 }
+            '3' { $secs = 300 }
+            '4' {
+                $rawS = Read-Host '  Enter duration in seconds (10..600)'
+                if ($rawS -match '^\d+$') { $secs = [int]$rawS }
+            }
+        }
+        if ($secs -lt 10) { continue }
+
+        Write-Host ''
+        Write-Host ("  [+] Starting {0}s Heavy Thermal Soak across {1} logical threads..." -f $secs, [Environment]::ProcessorCount) -ForegroundColor Green
+        $sum = Invoke-HeavyThermalStressTest -Seconds $secs -NvidiaSmiPath $nvPath -ConsoleLive
+        Write-Host ''
+        Write-Host '  === Heavy Thermal Soak Summary ===' -ForegroundColor Cyan
+        Write-Host '  Status       : ' -NoNewline
+        Write-TuiStatusTag -Status $sum.Status -NoNewline
+        Write-Host (" ({0})" -f $sum.StopReason)
+        Write-Host ("  Verification : {0}  |  Elapsed: {1}s ({2} samples)" -f $(if ($sum.VerificationPassed) { 'PASS (Zero Calculation Errors)' } else { 'FAIL (CPU Instability!)' }), $sum.ElapsedSeconds, $sum.SampleCount) -ForegroundColor White
+        Write-Host ("  CPU Temps    : Idle {0} -> Peak {1} | Steady-State: {2} (Rise: +{3} C)" -f $(if ($null -ne $sum.IdleTempC) { "$($sum.IdleTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.PeakTempC) { "$($sum.PeakTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.SteadyStateTempC) { "$($sum.SteadyStateTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.TempRiseC) { $sum.TempRiseC } else { 'N/A' })) -ForegroundColor White
+        Write-Host ("  CPU Clock %  : Peak {0}% -> Steady {1}% (Min {2}%, Drop {3}%)" -f $(if ($null -ne $sum.PeakClockPerfPct) { $sum.PeakClockPerfPct } else { 'N/A' }), $(if ($null -ne $sum.SteadyClockPerfPct) { $sum.SteadyClockPerfPct } else { 'N/A' }), $(if ($null -ne $sum.MinClockPerfPct) { $sum.MinClockPerfPct } else { 'N/A' }), $sum.ClockDropPct) -ForegroundColor White
+        if ($null -ne $sum.PeakGpuTempC) {
+            Write-Host ("  dGPU         : Peak {0} C | Avg Power: {1} W" -f $sum.PeakGpuTempC, $(if ($null -ne $sum.AvgGpuPowerW) { $sum.AvgGpuPowerW } else { 'N/A' })) -ForegroundColor White
+        }
+        if ($sum.ThrottlingDetected) {
+            Write-Host ("  [!] THROTTLING DETECTED: {0}" -f $sum.ThrottleReason) -ForegroundColor Yellow
+        }
+        Write-Host ''
+        Read-Host '  Press Enter to return' | Out-Null
+    }
+}
+
 function Show-TuiMainMenu {
     param([bool]$IsAdmin = (Test-IsAdmin))
 
@@ -548,7 +611,8 @@ function Show-TuiMainMenu {
         [PSCustomObject]@{ Key='4'; Action='InstallerTui'; Title='[4] Silent App Installer TUI (Ninite / WinUtil)';  Desc='Zero Prompts: Pick Presets or 39 Apps with Arrow Keys & Spacebar' },
         [PSCustomObject]@{ Key='5'; Action='AuditAndEss';  Title='[5] Full Audit + Auto-Install Resale Essentials';  Desc='All-in-One: Inspect Laptop & Silently Install 8 Buyer Essentials' },
         [PSCustomObject]@{ Key='6'; Action='UpgradeAll';   Title='[6] Silent Upgrade All Existing Apps';             Desc='Runs winget upgrade --all with zero Next/Accept prompts' },
-        [PSCustomObject]@{ Key='7'; Action='BatteryTui';   Title='[7] Timed Battery Drain Test (Everyday Load + Timer)'; Desc='Real Unplugged Endurance: 5m..60m or Full Drain w/ Live Chart & Timer' }
+        [PSCustomObject]@{ Key='7'; Action='BatteryTui';   Title='[7] Timed Battery Drain Test (Everyday Load + Timer)'; Desc='Real Unplugged Endurance: 5m..60m or Full Drain w/ Live Chart & Timer' },
+        [PSCustomObject]@{ Key='8'; Action='ThermalTui';   Title='[8] Heavy Thermal Stress Test (CPU+RAM Soak & Telemetry)'; Desc='Sustained 60s..300s All-Core Heat Soak: Temps, Clock Drop & Throttling' }
     )
     if (-not $IsAdmin) {
         $options += [PSCustomObject]@{ Key='E'; Action='Elevate'; Title='[E] Relaunch as Administrator (Recommended)'; Desc='Unlocks Vendor BIOS WMI, BitLocker, MDM CIM, and SSD SMART Wear' }
@@ -559,7 +623,7 @@ function Show-TuiMainMenu {
     while ($true) {
         try { Clear-Host } catch {}
         Show-TuiHeader -IsAdmin $IsAdmin
-        Write-Host '  Use [Up/Down] Arrows + [Enter], or press hotkey [1-7, E, 0]:' -ForegroundColor Yellow
+        Write-Host '  Use [Up/Down] Arrows + [Enter], or press hotkey [1-8, E, 0]:' -ForegroundColor Yellow
         Write-Host ''
 
         for ($i = 0; $i -lt $options.Count; $i++) {

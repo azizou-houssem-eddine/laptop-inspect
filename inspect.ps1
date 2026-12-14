@@ -29,13 +29,15 @@ param(
     [ValidateSet('everyday', 'light', 'heavy')][string]$BatteryTestMode = 'everyday',
     [int]$BatteryCutoffPct = 10,
     [switch]$BatteryTestOnly,
+    [int]$ThermalSoakSeconds = 0,
+    [switch]$ThermalStressOnly,
     [string]$CleanupTempPath = ''
 )
 
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.3.3'
+$script:ToolVersion = '1.4.0'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -55,6 +57,8 @@ if ($env:LI_BAT_ONLY -eq '1') { $BatteryTestOnly = $true }
 if ($env:LI_BAT_MINUTES -match '^-?\d+$') { $BatteryTestMinutes = [int]$env:LI_BAT_MINUTES }
 if ($env:LI_BAT_MODE -match '^(everyday|light|heavy)$') { $BatteryTestMode = $env:LI_BAT_MODE.ToLowerInvariant() }
 if ($env:LI_BAT_CUTOFF -match '^\d+$') { $BatteryCutoffPct = [int]$env:LI_BAT_CUTOFF }
+if ($env:LI_THERMAL_ONLY -eq '1') { $ThermalStressOnly = $true }
+if ($env:LI_THERMAL_SECONDS -match '^\d+$') { $ThermalSoakSeconds = [int]$env:LI_THERMAL_SECONDS }
 if (-not [string]::IsNullOrWhiteSpace($env:LI_INSTALL)) {
     $rawInst = $env:LI_INSTALL.Trim()
     if ($rawInst -match '^(essentials|office|tech|dev)$' -and [string]::IsNullOrWhiteSpace($InstallPreset)) {
@@ -75,6 +79,8 @@ if ($BatteryTestMinutes -lt -1) { $BatteryTestMinutes = -1 }
 if ($BatteryTestMinutes -gt 240) { $BatteryTestMinutes = 240 }
 if ($BatteryCutoffPct -lt 5) { $BatteryCutoffPct = 5 }
 if ($BatteryCutoffPct -gt 50) { $BatteryCutoffPct = 50 }
+if ($ThermalSoakSeconds -lt 0) { $ThermalSoakSeconds = 0 }
+if ($ThermalSoakSeconds -gt 600) { $ThermalSoakSeconds = 600 }
 
 function Test-IsAdmin {
     try {
@@ -190,6 +196,8 @@ function Request-OptionalElevation {
         [string]$BatModeFlag = 'everyday',
         [int]$BatCutoffFlag = 10,
         [switch]$BatOnlyFlag,
+        [int]$ThermalSecFlag = 0,
+        [switch]$ThermalOnlyFlag,
         [switch]$ForceElevate
     )
     if (Test-IsAdmin) { return $false }
@@ -245,6 +253,8 @@ function Request-OptionalElevation {
     if ($BatModeFlag -and $BatModeFlag -ne 'everyday') { $argParts += ('-BatteryTestMode {0}' -f $BatModeFlag) }
     if ($BatCutoffFlag -ne 10) { $argParts += ('-BatteryCutoffPct {0}' -f $BatCutoffFlag) }
     if ($BatOnlyFlag) { $argParts += '-BatteryTestOnly' }
+    if ($ThermalSecFlag -gt 0) { $argParts += ('-ThermalSoakSeconds {0}' -f $ThermalSecFlag) }
+    if ($ThermalOnlyFlag) { $argParts += '-ThermalStressOnly' }
     if (-not [string]::IsNullOrWhiteSpace($TargetOutDir)) { $argParts += ('-OutDir "{0}"' -f $TargetOutDir) }
     if (-not [string]::IsNullOrWhiteSpace($tempPath)) { $argParts += ('-CleanupTempPath "{0}"' -f $tempPath) }
 
@@ -521,6 +531,7 @@ input[type="text"], input[type="number"], select, textarea {
     <div class="btn-row">
       <button class="btn btn-primary btn-sm" onclick="scrollToWizard()">Start Guided Tests</button>
       <button class="btn btn-sm" onclick="scrollToBatteryTest()">Battery Timer</button>
+      <button class="btn btn-sm" onclick="scrollToThermalTest()">Thermal Soak</button>
       <button class="btn btn-sm" onclick="scrollToInstaller()">Silent App Installer</button>
       <button class="btn btn-pass btn-sm" id="btn-save-report" onclick="saveCompletedReport()">Save Completed Report</button>
       <button class="btn btn-sm" onclick="window.print()">Print / Save PDF</button>
@@ -948,6 +959,60 @@ input[type="text"], input[type="number"], select, textarea {
       <canvas id="bat-chart" class="test-canvas" style="height:210px; max-width:100%;" width="820" height="210"></canvas>
     </div>
   </div>
+
+  <!-- Section 6: Heavy Thermal Stress & Telemetry Soak -->
+  <div class="card" id="thermal-test-card">
+    <h2>
+      <span>6. Heavy Thermal Stress Test &amp; Live Telemetry Soak</span>
+      <span class="badge b-info" id="therm-badge">Ready</span>
+    </h2>
+    <p class="no-print" style="margin:0 0 10px 0; color:var(--muted);">
+      Saturates laptop heatsinks past the 10s PL2 turbo window using sustained 100% all-core verified SHA-256 + FP math + 8 MB/thread RAM bandwidth while plotting live CPU/GPU temperatures and clock % drop.
+    </p>
+    <div class="form-grid no-print">
+      <label class="field">Soak Duration
+        <select id="therm-sec-preset" onchange="onThermPresetChange(this.value)">
+          <option value="60" selected>60 sec (1 min - Quick Saturation)</option>
+          <option value="180">180 sec (3 min - Steady-State Soak)</option>
+          <option value="300">300 sec (5 min - Extended VRM Soak)</option>
+          <option value="custom">Custom Seconds (10..600s)...</option>
+        </select>
+      </label>
+      <label class="field" id="therm-custom-wrap" style="display:none;">Custom Seconds
+        <input type="number" id="therm-custom-secs" min="10" max="600" value="120">
+      </label>
+    </div>
+    <div class="btn-row no-print" style="margin-top:10px; align-items:center;">
+      <button class="btn btn-primary btn-sm" id="btn-therm-start" onclick="startThermalSoakTest()">Start Heavy Thermal Soak</button>
+      <button class="btn btn-fail btn-sm" id="btn-therm-stop" style="display:none;" onclick="stopThermalSoakTest()">Stop Early</button>
+      <button class="btn btn-sm" onclick="copyThermalOneLiner()">Copy PS Soak Command</button>
+    </div>
+    <div id="therm-offline-note" class="alert alert-info no-print" style="display:none; margin-top:10px;">
+      Opened offline via <code>file://</code>. Live background thermal soak requires running via the script server, or click <strong>Copy PS Soak Command</strong>.
+    </div>
+    <div id="therm-live-wrap" style="display:none; margin-top:12px;">
+      <div class="grid-4" style="margin-bottom:10px;">
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>Timer</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-timer-val">--:--</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>CPU Temp</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-cpu-val">-- C</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>CPU Clock %</span></div>
+          <div style="font-size:20px; font-weight:800;" id="therm-clk-val">--%</div>
+        </div>
+        <div class="lock-tile">
+          <div class="lock-tile-top"><span>dGPU Temp / Power</span></div>
+          <div style="font-size:15px; font-weight:700;" id="therm-gpu-val">N/A</div>
+        </div>
+      </div>
+      <div id="therm-summary-line" class="kpi-sub" style="margin-bottom:8px;"></div>
+      <canvas id="therm-chart" class="test-canvas" style="height:210px; max-width:100%;" width="820" height="210"></canvas>
+    </div>
+  </div>
 </div>
 
 <!-- Fullscreen Screen Inspection Overlay -->
@@ -1338,6 +1403,7 @@ input[type="text"], input[type="number"], select, textarea {
   window.prevStep = function () { window.goToStep((currentStepIdx - 1 + STEPS.length) % STEPS.length); };
   window.scrollToWizard = function () { document.getElementById('wizard-card').scrollIntoView({ behavior: 'smooth' }); };
   window.scrollToBatteryTest = function () { document.getElementById('battery-test-card').scrollIntoView({ behavior: 'smooth' }); };
+  window.scrollToThermalTest = function () { document.getElementById('thermal-test-card').scrollIntoView({ behavior: 'smooth' }); };
   window.scrollToInstaller = function () { document.getElementById('installer-card').scrollIntoView({ behavior: 'smooth' }); };
 
   window.setStepResult = function (val) {
@@ -2509,6 +2575,212 @@ input[type="text"], input[type="number"], select, textarea {
     }
   }
 
+  // ---- Section 6: Heavy Thermal Stress & Telemetry Soak ----
+  var thermPollTimer = null;
+
+  window.onThermPresetChange = function (val) {
+    document.getElementById('therm-custom-wrap').style.display = (val === 'custom') ? 'flex' : 'none';
+  };
+
+  function getChosenThermSecs() {
+    var p = document.getElementById('therm-sec-preset').value;
+    var s = (p === 'custom') ? (parseInt(document.getElementById('therm-custom-secs').value, 10) || 120) : parseInt(p, 10);
+    if (s < 10) s = 10;
+    if (s > 600) s = 600;
+    return s;
+  }
+
+  window.copyThermalOneLiner = function () {
+    var s = getChosenThermSecs();
+    var cmd = "$env:LI_THERMAL_SECONDS='" + s + "'; $env:LI_THERMAL_ONLY='1'; irm is.gd/lapcheck | iex";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(cmd).then(function () { showToast('Copied PowerShell thermal soak command'); });
+    } else {
+      window.prompt('Copy PowerShell thermal soak command:', cmd);
+    }
+  };
+
+  function drawThermalChart(samples) {
+    var c = document.getElementById('therm-chart');
+    if (!c) return;
+    var ctx = c.getContext('2d');
+    var W = c.width, H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, W, H);
+
+    var padL = 46, padR = 52, padT = 18, padB = 26;
+    var pw = W - padL - padR, ph = H - padT - padB;
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.font = '11px monospace';
+    ctx.fillStyle = '#94a3b8';
+    for (var g = 0; g <= 4; g++) {
+      var gy = padT + (ph * g / 4);
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(W - padR, gy); ctx.stroke();
+      ctx.fillText((120 - g * 25) + 'C', 6, gy + 4);
+    }
+
+    var arr = toArr(samples);
+    if (arr.length < 2) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText('Collecting live thermal telemetry samples...', padL + 16, padT + 40);
+      return;
+    }
+
+    var maxT = Math.max(1, Number(arr[arr.length - 1].ElapsedSec || 1));
+    ctx.strokeStyle = '#ef4444';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    var startedCpu = false;
+    for (var i = 0; i < arr.length; i++) {
+      var ct = arr[i].CpuTempC;
+      if (ct === null || ct === undefined) continue;
+      var x = padL + (Number(arr[i].ElapsedSec || 0) / maxT) * pw;
+      var y = padT + ph - (Math.max(20, Math.min(120, Number(ct))) - 20) / 100 * ph;
+      if (!startedCpu) { ctx.moveTo(x, y); startedCpu = true; } else ctx.lineTo(x, y);
+    }
+    if (startedCpu) ctx.stroke();
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    var startedClk = false;
+    for (var j = 0; j < arr.length; j++) {
+      var ck = arr[j].ClockPerfPct;
+      if (ck === null || ck === undefined) continue;
+      var cx = padL + (Number(arr[j].ElapsedSec || 0) / maxT) * pw;
+      var cy = padT + ph - (Math.max(0, Math.min(160, Number(ck))) / 160) * ph;
+      if (!startedClk) { ctx.moveTo(cx, cy); startedClk = true; } else ctx.lineTo(cx, cy);
+    }
+    if (startedClk) ctx.stroke();
+
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    var startedGpu = false;
+    for (var k = 0; k < arr.length; k++) {
+      var gt = arr[k].GpuTempC;
+      if (gt === null || gt === undefined) continue;
+      var gx = padL + (Number(arr[k].ElapsedSec || 0) / maxT) * pw;
+      var gpy = padT + ph - (Math.max(20, Math.min(120, Number(gt))) - 20) / 100 * ph;
+      if (!startedGpu) { ctx.moveTo(gx, gpy); startedGpu = true; } else ctx.lineTo(gx, gpy);
+    }
+    if (startedGpu) ctx.stroke();
+
+    ctx.fillStyle = '#ef4444'; ctx.fillText('Red: CPU Temp (C)', padL + 8, H - 8);
+    ctx.fillStyle = '#38bdf8'; ctx.fillText('Blue: Clock % (0-160%)', padL + 145, H - 8);
+    ctx.fillStyle = '#22c55e'; ctx.fillText('Green: dGPU Temp (C)', padL + 315, H - 8);
+  }
+
+  function renderThermalSoakState(st) {
+    var wrap = document.getElementById('therm-live-wrap');
+    if (wrap && (st.Running || st.Summary || toArr(st.Samples).length > 0)) wrap.style.display = 'block';
+
+    var badge = document.getElementById('therm-badge');
+    if (badge) {
+      if (st.Running) {
+        badge.className = 'badge b-info';
+        badge.textContent = 'Soaking (' + (st.TargetSeconds || 60) + 's)';
+      } else if (st.Summary) {
+        var sc = st.Summary.Status === 'FAIL' ? 'b-fail' : (st.Summary.Status === 'WARN' ? 'b-warn' : (st.Summary.Status === 'PASS' ? 'b-pass' : 'b-unavail'));
+        badge.className = 'badge ' + sc;
+        badge.textContent = st.Summary.Status + ' (' + (st.Summary.StopReason || st.State) + ')';
+      }
+    }
+
+    var remTxt = st.Running ? fmtSecClock(st.RemainingSeconds) : ('Done (' + fmtSecClock(st.ElapsedSeconds || 0) + ')');
+    document.getElementById('therm-timer-val').textContent = remTxt;
+
+    var cur = st.CurrentSample || (toArr(st.Samples).length ? toArr(st.Samples)[toArr(st.Samples).length - 1] : null);
+    if (cur) {
+      document.getElementById('therm-cpu-val').textContent = (cur.CpuTempC !== null && cur.CpuTempC !== undefined) ? (cur.CpuTempC + ' C') : 'N/A';
+      document.getElementById('therm-clk-val').textContent = (cur.ClockPerfPct !== null && cur.ClockPerfPct !== undefined) ? (cur.ClockPerfPct + '%') : 'N/A';
+      document.getElementById('therm-gpu-val').textContent = (cur.GpuTempC !== null && cur.GpuTempC !== undefined)
+        ? (cur.GpuTempC + ' C' + (cur.GpuPowerW ? ' / ' + cur.GpuPowerW + ' W' : ''))
+        : 'N/A';
+    }
+
+    var sumLine = document.getElementById('therm-summary-line');
+    if (st.Summary && sumLine) {
+      var sm = st.Summary;
+      sumLine.textContent = 'Verify: ' + (sm.VerificationPassed ? 'PASS' : 'FAIL') +
+        ' | CPU Peak: ' + (sm.PeakTempC !== null && sm.PeakTempC !== undefined ? sm.PeakTempC + ' C' : 'N/A') +
+        ' (Steady: ' + (sm.SteadyStateTempC !== null && sm.SteadyStateTempC !== undefined ? sm.SteadyStateTempC + ' C' : 'N/A') + ')' +
+        ' | Clock: Peak ' + (sm.PeakClockPerfPct !== null && sm.PeakClockPerfPct !== undefined ? sm.PeakClockPerfPct + '%' : 'N/A') +
+        ' -> Steady ' + (sm.SteadyClockPerfPct !== null && sm.SteadyClockPerfPct !== undefined ? sm.SteadyClockPerfPct + '%' : 'N/A') +
+        ' (Drop ' + (sm.ClockDropPct || 0) + '%)' +
+        (sm.ThrottlingDetected ? (' | THROTTLING: ' + sm.ThrottleReason) : '');
+    } else if (sumLine && st.Running) {
+      sumLine.textContent = 'Running 100% all-core verified SHA-256 + FP + 8MB/thread RAM soak (' + toArr(st.Samples).length + ' samples)...';
+    }
+
+    drawThermalChart(st.Samples || []);
+
+    var startBtn = document.getElementById('btn-therm-start');
+    var stopBtn = document.getElementById('btn-therm-stop');
+    if (st.Running) {
+      startBtn.disabled = true;
+      stopBtn.style.display = 'inline-flex';
+    } else {
+      startBtn.disabled = false;
+      stopBtn.style.display = 'none';
+      if (thermPollTimer) { clearInterval(thermPollTimer); thermPollTimer = null; }
+    }
+  }
+
+  function pollThermalSoakStatus() {
+    fetch('/api/thermal-test/status').then(function (r) { return r.json(); }).then(function (st) {
+      renderThermalSoakState(st);
+    }).catch(function () {});
+  }
+
+  window.startThermalSoakTest = function () {
+    if (window.__LI_SERVER__ !== true) {
+      showToast('Offline HTML cannot run thermal soak. Use Copy PS Soak Command.');
+      return;
+    }
+    var secs = getChosenThermSecs();
+    fetch('/api/thermal-test/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seconds: secs })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (!res || !res.ok) {
+        showToast((res && res.error) ? res.error : 'Failed to start thermal soak');
+        return;
+      }
+      showToast('Heavy thermal soak started (' + secs + 's)');
+      if (thermPollTimer) clearInterval(thermPollTimer);
+      pollThermalSoakStatus();
+      thermPollTimer = setInterval(pollThermalSoakStatus, 1000);
+    }).catch(function () { showToast('Thermal soak start failed'); });
+  };
+
+  window.stopThermalSoakTest = function () {
+    fetch('/api/thermal-test/stop', { method: 'POST' }).then(function () {
+      showToast('Stopping thermal soak and saving telemetry...');
+    }).catch(function () {});
+  };
+
+  function renderInitialThermalSoak() {
+    if (window.__LI_SERVER__ !== true) {
+      var off = document.getElementById('therm-offline-note');
+      if (off) off.style.display = 'block';
+    }
+    if (reportData.ThermalSoak) {
+      renderThermalSoakState({
+        Running: false,
+        State: reportData.ThermalSoak.Status || 'Completed',
+        TargetSeconds: reportData.ThermalSoak.ElapsedSeconds || 0,
+        ElapsedSeconds: reportData.ThermalSoak.ElapsedSeconds || 0,
+        RemainingSeconds: 0,
+        Summary: reportData.ThermalSoak,
+        Samples: reportData.ThermalSoakSamples || []
+      });
+    }
+  }
+
   // Init
   try {
     var savedTheme = localStorage.getItem('li-theme');
@@ -2525,6 +2797,7 @@ input[type="text"], input[type="number"], select, textarea {
   renderTopAndScoring();
   renderInstallerSection();
   renderInitialBatteryDrain();
+  renderInitialThermalSoak();
 })();
 </script>
 </body>
@@ -3559,6 +3832,320 @@ function Get-CpuAndThermalTest {
         ThrottlingSuspected  = $throttlingSuspected
         LoadSamples          = @($loadSamples)
     }
+}
+
+function Get-NvidiaTelemetryQuick {
+    param([string]$NvidiaSmiPath)
+    if ([string]::IsNullOrWhiteSpace($NvidiaSmiPath) -or -not (Test-Path -LiteralPath $NvidiaSmiPath)) {
+        return $null
+    }
+    try {
+        $out = & $NvidiaSmiPath --query-gpu=temperature.gpu,power.draw --format=csv,noheader,nounits 2>$null
+        if ($out -and $out[0]) {
+            $parts = ($out[0].ToString()) -split ',\s*'
+            $tVal = if ($parts.Count -ge 1 -and $parts[0] -match '^\s*(\d+(\.\d+)?)') { [double]$matches[1] } else { $null }
+            $pVal = if ($parts.Count -ge 2 -and $parts[1] -match '^\s*(\d+(\.\d+)?)') { [Math]::Round([double]$matches[1], 1) } else { $null }
+            return [PSCustomObject]@{ TempC = $tVal; PowerDrawW = $pVal }
+        }
+    } catch {}
+    return $null
+}
+
+function Get-ThermalSoakSample {
+    param(
+        [double]$ElapsedSec = 0.0,
+        [string]$NvidiaSmiPath = ''
+    )
+
+    $cpuTemp = Get-CpuTempCelsius
+    $nv = Get-NvidiaTelemetryQuick -NvidiaSmiPath $NvidiaSmiPath
+    $gpuTemp = if ($nv) { $nv.TempC } else { $null }
+    $gpuWatts = if ($nv) { $nv.PowerDrawW } else { $null }
+
+    $clkPct = $null
+    try {
+        $cVal = (Get-Counter '\Processor Information(_Total)\% Processor Performance' -ErrorAction Stop).CounterSamples[0].CookedValue
+        if ($cVal -gt 0) { $clkPct = [Math]::Round($cVal, 1) }
+    } catch {}
+
+    $batNow = Get-BatteryLiveSample
+
+    return [PSCustomObject]@{
+        Timestamp    = (Get-Date).ToString('HH:mm:ss')
+        ElapsedSec   = [Math]::Round($ElapsedSec, 1)
+        CpuTempC     = $cpuTemp
+        GpuTempC     = $gpuTemp
+        GpuPowerW    = $gpuWatts
+        ClockPerfPct = $clkPct
+        PowerOnline  = $batNow.PowerOnline
+        VoltageMv    = $batNow.VoltageMv
+    }
+}
+
+function Measure-ThermalSoakSummary {
+    param(
+        [array]$Samples = @(),
+        $IdleTempC = $null,
+        [bool]$VerificationPassed = $true,
+        [string]$StopReason = 'Completed'
+    )
+
+    $arr = @($Samples | Where-Object { $null -ne $_ })
+    if ($arr.Count -eq 0) {
+        return [PSCustomObject]@{
+            Status             = if (-not $VerificationPassed) { 'FAIL' } else { 'UNAVAILABLE' }
+            StopReason         = $StopReason
+            SampleCount        = 0
+            ElapsedSeconds     = 0
+            VerificationPassed = $VerificationPassed
+            IdleTempC          = $IdleTempC
+            PeakTempC          = $null
+            SteadyStateTempC   = $null
+            TempRiseC          = $null
+            PeakGpuTempC       = $null
+            AvgGpuPowerW       = $null
+            PeakClockPerfPct   = $null
+            SteadyClockPerfPct = $null
+            MinClockPerfPct    = $null
+            ClockDropPct       = 0.0
+            ThrottlingDetected = $false
+            ThrottleReason     = ''
+        }
+    }
+
+    $elapsedSec = [int][Math]::Round([Math]::Max(0.0, ([double]$arr[$arr.Count - 1].ElapsedSec - [double]$arr[0].ElapsedSec)))
+    $tailCount = [Math]::Max(1, [int][Math]::Ceiling($arr.Count * 0.25))
+    $tailSamples = @($arr | Select-Object -Last $tailCount)
+
+    $cpuTemps = @($arr | Where-Object { $null -ne $_.CpuTempC } | Select-Object -ExpandProperty CpuTempC)
+    $tailCpuTemps = @($tailSamples | Where-Object { $null -ne $_.CpuTempC } | Select-Object -ExpandProperty CpuTempC)
+    $peakTemp = if ($cpuTemps.Count -gt 0) { [Math]::Round(($cpuTemps | Measure-Object -Maximum).Maximum, 1) } else { $null }
+    $steadyTemp = if ($tailCpuTemps.Count -gt 0) { [Math]::Round(($tailCpuTemps | Measure-Object -Average).Average, 1) } else { $peakTemp }
+    $tempRise = if ($null -ne $peakTemp -and $null -ne $IdleTempC) { [Math]::Round($peakTemp - [double]$IdleTempC, 1) } else { $null }
+
+    $gpuTemps = @($arr | Where-Object { $null -ne $_.GpuTempC } | Select-Object -ExpandProperty GpuTempC)
+    $gpuWatts = @($arr | Where-Object { $null -ne $_.GpuPowerW -and $_.GpuPowerW -gt 0 } | Select-Object -ExpandProperty GpuPowerW)
+    $peakGpuTemp = if ($gpuTemps.Count -gt 0) { [Math]::Round(($gpuTemps | Measure-Object -Maximum).Maximum, 1) } else { $null }
+    $avgGpuWatts = if ($gpuWatts.Count -gt 0) { [Math]::Round(($gpuWatts | Measure-Object -Average).Average, 1) } else { $null }
+
+    $clks = @($arr | Where-Object { $null -ne $_.ClockPerfPct -and $_.ClockPerfPct -gt 0 } | Select-Object -ExpandProperty ClockPerfPct)
+    $tailClks = @($tailSamples | Where-Object { $null -ne $_.ClockPerfPct -and $_.ClockPerfPct -gt 0 } | Select-Object -ExpandProperty ClockPerfPct)
+    $peakClk = if ($clks.Count -gt 0) { [Math]::Round(($clks | Measure-Object -Maximum).Maximum, 1) } else { $null }
+    $minClk = if ($clks.Count -gt 0) { [Math]::Round(($clks | Measure-Object -Minimum).Minimum, 1) } else { $null }
+    $steadyClk = if ($tailClks.Count -gt 0) { [Math]::Round(($tailClks | Measure-Object -Average).Average, 1) } else { $null }
+    $clkDrop = if ($null -ne $peakClk -and $null -ne $steadyClk -and $peakClk -gt $steadyClk) {
+        [Math]::Round($peakClk - $steadyClk, 1)
+    } else { 0.0 }
+
+    $stuckSensor = ($null -ne $peakTemp -and $null -ne $IdleTempC -and $peakTemp -eq [double]$IdleTempC -and [double]$IdleTempC -ge 90.0)
+    $throttling = $false
+    $reasons = @()
+    if (-not $stuckSensor) {
+        if ($null -ne $steadyTemp -and $steadyTemp -ge 95.0) {
+            $throttling = $true
+            $reasons += ("Sustained CPU temp {0}C" -f $steadyTemp)
+        } elseif ($null -ne $peakTemp -and $peakTemp -ge 92.0 -and $null -ne $steadyClk -and $steadyClk -lt 80.0) {
+            $throttling = $true
+            $reasons += ("CPU {0}C with clock drop to {1}%" -f $peakTemp, $steadyClk)
+        }
+    }
+    if ($null -ne $peakClk -and $peakClk -ge 90.0 -and $null -ne $steadyClk -and $steadyClk -gt 0 -and $clkDrop -ge 25.0) {
+        $throttling = $true
+        $reasons += ("Clock fell {0}% ({1}% -> {2}%)" -f $clkDrop, $peakClk, $steadyClk)
+    }
+    if ($null -ne $peakGpuTemp -and $peakGpuTemp -ge 90.0) {
+        $throttling = $true
+        $reasons += ("dGPU peak {0}C" -f $peakGpuTemp)
+    }
+
+    $hasAnyMetric = ($null -ne $peakTemp -and -not $stuckSensor) -or ($null -ne $peakGpuTemp) -or ($null -ne $peakClk)
+    $status = if (-not $VerificationPassed) {
+        'FAIL'
+    } elseif ($throttling) {
+        'WARN'
+    } elseif ($hasAnyMetric) {
+        'PASS'
+    } else {
+        'UNAVAILABLE'
+    }
+
+    return [PSCustomObject]@{
+        Status             = $status
+        StopReason         = $StopReason
+        SampleCount        = $arr.Count
+        ElapsedSeconds     = $elapsedSec
+        VerificationPassed = $VerificationPassed
+        IdleTempC          = $IdleTempC
+        PeakTempC          = if ($stuckSensor) { $null } else { $peakTemp }
+        SteadyStateTempC   = if ($stuckSensor) { $null } else { $steadyTemp }
+        TempRiseC          = if ($stuckSensor) { $null } else { $tempRise }
+        PeakGpuTempC       = $peakGpuTemp
+        AvgGpuPowerW       = $avgGpuWatts
+        PeakClockPerfPct   = $peakClk
+        SteadyClockPerfPct = $steadyClk
+        MinClockPerfPct    = $minClk
+        ClockDropPct       = $clkDrop
+        ThrottlingDetected = $throttling
+        ThrottleReason     = ($reasons -join '; ')
+    }
+}
+
+function Invoke-HeavyThermalStressTest {
+    param(
+        [int]$Seconds = 60,
+        [string]$NvidiaSmiPath = '',
+        [hashtable]$ProgressState = $null,
+        [switch]$ConsoleLive
+    )
+
+    if ($Seconds -lt 10) { $Seconds = 10 }
+    if ($Seconds -gt 600) { $Seconds = 600 }
+    if ([string]::IsNullOrWhiteSpace($NvidiaSmiPath) -and (Get-Command -Name 'Find-NvidiaSmiPath' -ErrorAction SilentlyContinue)) {
+        $NvidiaSmiPath = Find-NvidiaSmiPath
+    }
+
+    $threads = [Math]::Max(1, [Environment]::ProcessorCount)
+    $idleTemp = Get-CpuTempCelsius
+
+    $seedBytes = [System.Text.Encoding]::ASCII.GetBytes('LaptopInspect-ThermalSoak-2026')
+    $shaInit = [System.Security.Cryptography.SHA256]::Create()
+    $buf = $seedBytes
+    for ($r = 0; $r -lt 200; $r++) { $buf = $shaInit.ComputeHash($buf) }
+    $expectedHash = [BitConverter]::ToString($buf)
+    $shaInit.Dispose()
+
+    $expectedFp = 0.0
+    for ($k = 1; $k -le 1500; $k++) {
+        $expectedFp += [Math]::Sqrt($k * 1.37) * [Math]::Sin($k * 0.017) + [Math]::Cos($k * 0.013)
+    }
+
+    $ctrl = [hashtable]::Synchronized(@{ Stop = $false })
+    $samples = New-Object System.Collections.ArrayList
+    $stopReason = 'Completed'
+    $verificationPassed = $true
+
+    if ($ProgressState) {
+        $ProgressState.Running = $true
+        $ProgressState.State = 'Running'
+        $ProgressState.TargetSeconds = $Seconds
+        $ProgressState.ElapsedSeconds = 0
+        $ProgressState.RemainingSeconds = $Seconds
+        $ProgressState.CancelRequested = $false
+        $ProgressState.IdleTempC = $idleTemp
+        $ProgressState.CurrentSample = $null
+        $ProgressState.Summary = $null
+        $ProgressState.Samples.Clear()
+    }
+
+    $workerScript = {
+        param($Ctrl, $ExpHash, $ExpFp)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $seed = [System.Text.Encoding]::ASCII.GetBytes('LaptopInspect-ThermalSoak-2026')
+        $mem = New-Object byte[] (8MB)
+        $ok = $true
+        $iter = 0
+        try {
+            while (-not $Ctrl.Stop) {
+                $b = $seed
+                for ($r = 0; $r -lt 200; $r++) { $b = $sha.ComputeHash($b) }
+                if ([BitConverter]::ToString($b) -ne $ExpHash) { $ok = $false; break }
+
+                $fp = 0.0
+                for ($k = 1; $k -le 1500; $k++) {
+                    $fp += [Math]::Sqrt($k * 1.37) * [Math]::Sin($k * 0.017) + [Math]::Cos($k * 0.013)
+                }
+                if ([Math]::Abs($fp - $ExpFp) -gt 1e-6) { $ok = $false; break }
+
+                $tag = [byte](($iter * 31) -band 0xFF)
+                for ($off = 0; $off -lt $mem.Length; $off += 4096) { $mem[$off] = $tag }
+                $iter++
+            }
+        } finally {
+            $sha.Dispose()
+            $mem = $null
+        }
+        return [PSCustomObject]@{ Ok = $ok; Iterations = $iter }
+    }
+
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $threads)
+    $pool.Open()
+    $handles = @()
+    try {
+        if (Get-Command -Name 'Set-BatteryTestKeepAwake' -ErrorAction SilentlyContinue) {
+            Set-BatteryTestKeepAwake -Enable $true
+        }
+        for ($w = 0; $w -lt $threads; $w++) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($workerScript).AddArgument($ctrl).AddArgument($expectedHash).AddArgument($expectedFp)
+            $handles += [PSCustomObject]@{ Ps = $ps; Async = $ps.BeginInvoke() }
+        }
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+            if ($ProgressState -and $ProgressState.CancelRequested) {
+                $stopReason = 'Stopped Early by User'
+                break
+            }
+            if ($ConsoleLive) {
+                try {
+                    if (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
+                        $rk = [Console]::ReadKey($true)
+                        if ($rk.Key -eq [ConsoleKey]::Q -or $rk.Key -eq [ConsoleKey]::Escape) {
+                            $stopReason = 'Stopped Early by User'
+                            break
+                        }
+                    }
+                } catch {}
+            }
+
+            $el = $sw.Elapsed.TotalSeconds
+            $samp = Get-ThermalSoakSample -ElapsedSec $el -NvidiaSmiPath $NvidiaSmiPath
+            [void]$samples.Add($samp)
+            if ($ProgressState) {
+                $ProgressState.ElapsedSeconds = [int][Math]::Round($el)
+                $ProgressState.RemainingSeconds = [Math]::Max(0, [int][Math]::Ceiling($Seconds - $el))
+                $ProgressState.CurrentSample = $samp
+                [void]$ProgressState.Samples.Add($samp)
+            }
+
+            if ($ConsoleLive) {
+                $tStr = if ($null -ne $samp.CpuTempC) { "$($samp.CpuTempC)C" } else { 'N/A' }
+                $cStr = if ($null -ne $samp.ClockPerfPct) { "$($samp.ClockPerfPct)%" } else { 'N/A' }
+                $gStr = if ($null -ne $samp.GpuTempC) { (" | GPU: {0}C{1}" -f $samp.GpuTempC, $(if ($null -ne $samp.GpuPowerW) { " ($($samp.GpuPowerW)W)" } else { '' })) } else { '' }
+                $elInt = [int][Math]::Floor($el)
+                Write-Host ("`r  [SOAK {0:00}:{1:00}/{2:00}:{3:00}] Threads: {4} | CPU: {5} | Clk: {6}{7} | [Q]=Stop   " -f [Math]::Floor($elInt / 60), ($elInt % 60), [Math]::Floor($Seconds / 60), ($Seconds % 60), $threads, $tStr, $cStr, $gStr) -NoNewline -ForegroundColor Cyan
+            }
+
+            Start-Sleep -Milliseconds 1000
+        }
+        if ($ConsoleLive) { Write-Host '' }
+    } finally {
+        $ctrl.Stop = $true
+        foreach ($h in $handles) {
+            try {
+                [void]$h.Async.AsyncWaitHandle.WaitOne(3000)
+                $res = $h.Ps.EndInvoke($h.Async)
+                foreach ($r in $res) {
+                    if (-not $r.Ok) { $verificationPassed = $false }
+                }
+            } catch {} finally {
+                try { $h.Ps.Dispose() } catch {}
+            }
+        }
+        try { $pool.Close(); $pool.Dispose() } catch {}
+        if (Get-Command -Name 'Set-BatteryTestKeepAwake' -ErrorAction SilentlyContinue) {
+            Set-BatteryTestKeepAwake -Enable $false
+        }
+    }
+
+    $summary = Measure-ThermalSoakSummary -Samples @($samples.ToArray()) -IdleTempC $idleTemp -VerificationPassed $verificationPassed -StopReason $stopReason
+    if ($ProgressState) {
+        $ProgressState.Running = $false
+        $ProgressState.State = if ($stopReason -eq 'Completed') { 'Completed' } else { 'Stopped' }
+        $ProgressState.Summary = $summary
+    }
+    return $summary
 }
 # --- END 20-system-cpu.ps1 ---
 
@@ -5794,6 +6381,21 @@ function Get-BuyerVerdict {
         }
     }
 
+    # 6c. Heavy Thermal Soak Rules
+    if ($ReportData.PSObject.Properties.Name -contains 'ThermalSoak' -and $null -ne $ReportData.ThermalSoak) {
+        $ts = $ReportData.ThermalSoak
+        if (-not $ts.VerificationPassed) {
+            $score -= 40
+            $criticalFlags += 'CPU calculation checksum FAILED under heavy thermal soak'
+            $deductions += '-40: Thermal soak calculation failure'
+        }
+        if ($ts.ThrottlingDetected) {
+            $score -= 15
+            $warnings += ("Sustained thermal throttling under heavy soak ({0})" -f $ts.ThrottleReason)
+            $deductions += '-15: Sustained heavy thermal throttling'
+        }
+    }
+
     # 7. Device Manager Errors
     if ($per -and $per.DeviceErrors) {
         $actErrs = @($per.DeviceErrors | Where-Object { -not $_.IsDisabled })
@@ -6387,6 +6989,69 @@ function Invoke-TuiBatteryDrainMenu {
     }
 }
 
+function Invoke-TuiThermalStressMenu {
+    if (-not (Test-InteractiveConsole)) { return }
+    $nvPath = if (Get-Command -Name 'Find-NvidiaSmiPath' -ErrorAction SilentlyContinue) { Find-NvidiaSmiPath } else { '' }
+
+    while ($true) {
+        $idleT = Get-CpuTempCelsius
+        $nvNow = Get-NvidiaTelemetryQuick -NvidiaSmiPath $nvPath
+        try { Clear-Host } catch {}
+        Show-TuiHeader -Subtitle 'Heavy Thermal Stress Test & Live Telemetry Soak'
+        $tStr = if ($null -ne $idleT) { "$idleT C" } else { 'UNAVAILABLE (ACPI sensor absent)' }
+        $gStr = if ($nvNow -and $null -ne $nvNow.TempC) { ("  |  dGPU: {0} C ({1} W)" -f $nvNow.TempC, $(if ($null -ne $nvNow.PowerDrawW) { $nvNow.PowerDrawW } else { '?' })) } else { '' }
+        Write-Host ("  Baseline    : CPU {0}{1}  |  Threads: {2}" -f $tStr, $gStr, [Environment]::ProcessorCount) -ForegroundColor White
+        Write-Host '  Workload    : 100% All-Core Verified SHA-256 + FP Math + 8MB/Thread RAM Bandwidth' -ForegroundColor Gray
+        Write-Host ''
+        Write-Host '  SELECT SOAK DURATION:' -ForegroundColor Cyan
+        Write-Host '    [1]  60 sec (1 min)  - Quick Thermal Saturation Check (Past PL2 Turbo)' -ForegroundColor White
+        Write-Host '    [2] 180 sec (3 min)  - Standard Heatsink & Fan Steady-State Soak' -ForegroundColor White
+        Write-Host '    [3] 300 sec (5 min)  - Heavy Extended Thermal & VRM Soak' -ForegroundColor White
+        Write-Host '    [4] Custom Seconds (10..600s)' -ForegroundColor White
+        Write-Host '    [B] Back to Main Menu' -ForegroundColor Yellow
+        Write-Host ''
+        Write-Host '  Select option [1-4, B]: ' -NoNewline -ForegroundColor Cyan
+
+        $k = [Console]::ReadKey($true)
+        $ch = $k.KeyChar.ToString().ToUpperInvariant()
+        Write-Host $ch
+
+        if ($ch -eq 'B' -or $k.Key -eq [ConsoleKey]::Escape) { return }
+
+        $secs = 0
+        switch ($ch) {
+            '1' { $secs = 60 }
+            '2' { $secs = 180 }
+            '3' { $secs = 300 }
+            '4' {
+                $rawS = Read-Host '  Enter duration in seconds (10..600)'
+                if ($rawS -match '^\d+$') { $secs = [int]$rawS }
+            }
+        }
+        if ($secs -lt 10) { continue }
+
+        Write-Host ''
+        Write-Host ("  [+] Starting {0}s Heavy Thermal Soak across {1} logical threads..." -f $secs, [Environment]::ProcessorCount) -ForegroundColor Green
+        $sum = Invoke-HeavyThermalStressTest -Seconds $secs -NvidiaSmiPath $nvPath -ConsoleLive
+        Write-Host ''
+        Write-Host '  === Heavy Thermal Soak Summary ===' -ForegroundColor Cyan
+        Write-Host '  Status       : ' -NoNewline
+        Write-TuiStatusTag -Status $sum.Status -NoNewline
+        Write-Host (" ({0})" -f $sum.StopReason)
+        Write-Host ("  Verification : {0}  |  Elapsed: {1}s ({2} samples)" -f $(if ($sum.VerificationPassed) { 'PASS (Zero Calculation Errors)' } else { 'FAIL (CPU Instability!)' }), $sum.ElapsedSeconds, $sum.SampleCount) -ForegroundColor White
+        Write-Host ("  CPU Temps    : Idle {0} -> Peak {1} | Steady-State: {2} (Rise: +{3} C)" -f $(if ($null -ne $sum.IdleTempC) { "$($sum.IdleTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.PeakTempC) { "$($sum.PeakTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.SteadyStateTempC) { "$($sum.SteadyStateTempC) C" } else { 'N/A' }), $(if ($null -ne $sum.TempRiseC) { $sum.TempRiseC } else { 'N/A' })) -ForegroundColor White
+        Write-Host ("  CPU Clock %  : Peak {0}% -> Steady {1}% (Min {2}%, Drop {3}%)" -f $(if ($null -ne $sum.PeakClockPerfPct) { $sum.PeakClockPerfPct } else { 'N/A' }), $(if ($null -ne $sum.SteadyClockPerfPct) { $sum.SteadyClockPerfPct } else { 'N/A' }), $(if ($null -ne $sum.MinClockPerfPct) { $sum.MinClockPerfPct } else { 'N/A' }), $sum.ClockDropPct) -ForegroundColor White
+        if ($null -ne $sum.PeakGpuTempC) {
+            Write-Host ("  dGPU         : Peak {0} C | Avg Power: {1} W" -f $sum.PeakGpuTempC, $(if ($null -ne $sum.AvgGpuPowerW) { $sum.AvgGpuPowerW } else { 'N/A' })) -ForegroundColor White
+        }
+        if ($sum.ThrottlingDetected) {
+            Write-Host ("  [!] THROTTLING DETECTED: {0}" -f $sum.ThrottleReason) -ForegroundColor Yellow
+        }
+        Write-Host ''
+        Read-Host '  Press Enter to return' | Out-Null
+    }
+}
+
 function Show-TuiMainMenu {
     param([bool]$IsAdmin = (Test-IsAdmin))
 
@@ -6397,7 +7062,8 @@ function Show-TuiMainMenu {
         [PSCustomObject]@{ Key='4'; Action='InstallerTui'; Title='[4] Silent App Installer TUI (Ninite / WinUtil)';  Desc='Zero Prompts: Pick Presets or 39 Apps with Arrow Keys & Spacebar' },
         [PSCustomObject]@{ Key='5'; Action='AuditAndEss';  Title='[5] Full Audit + Auto-Install Resale Essentials';  Desc='All-in-One: Inspect Laptop & Silently Install 8 Buyer Essentials' },
         [PSCustomObject]@{ Key='6'; Action='UpgradeAll';   Title='[6] Silent Upgrade All Existing Apps';             Desc='Runs winget upgrade --all with zero Next/Accept prompts' },
-        [PSCustomObject]@{ Key='7'; Action='BatteryTui';   Title='[7] Timed Battery Drain Test (Everyday Load + Timer)'; Desc='Real Unplugged Endurance: 5m..60m or Full Drain w/ Live Chart & Timer' }
+        [PSCustomObject]@{ Key='7'; Action='BatteryTui';   Title='[7] Timed Battery Drain Test (Everyday Load + Timer)'; Desc='Real Unplugged Endurance: 5m..60m or Full Drain w/ Live Chart & Timer' },
+        [PSCustomObject]@{ Key='8'; Action='ThermalTui';   Title='[8] Heavy Thermal Stress Test (CPU+RAM Soak & Telemetry)'; Desc='Sustained 60s..300s All-Core Heat Soak: Temps, Clock Drop & Throttling' }
     )
     if (-not $IsAdmin) {
         $options += [PSCustomObject]@{ Key='E'; Action='Elevate'; Title='[E] Relaunch as Administrator (Recommended)'; Desc='Unlocks Vendor BIOS WMI, BitLocker, MDM CIM, and SSD SMART Wear' }
@@ -6408,7 +7074,7 @@ function Show-TuiMainMenu {
     while ($true) {
         try { Clear-Host } catch {}
         Show-TuiHeader -IsAdmin $IsAdmin
-        Write-Host '  Use [Up/Down] Arrows + [Enter], or press hotkey [1-7, E, 0]:' -ForegroundColor Yellow
+        Write-Host '  Use [Up/Down] Arrows + [Enter], or press hotkey [1-8, E, 0]:' -ForegroundColor Yellow
         Write-Host ''
 
         for ($i = 0; $i -lt $options.Count; $i++) {
@@ -6568,6 +7234,22 @@ function Start-ReportHttpServer {
     $batDrainAsync = $null
     $batDrainRunspace = $null
 
+    $thermalState = [hashtable]::Synchronized(@{
+        Running          = $false
+        State            = 'Idle'
+        TargetSeconds    = 60
+        ElapsedSeconds   = 0
+        RemainingSeconds = 0
+        CancelRequested  = $false
+        IdleTempC        = $null
+        CurrentSample    = $null
+        Summary          = $null
+        Samples          = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    })
+    $thermalBg = $null
+    $thermalAsync = $null
+    $thermalRunspace = $null
+
     try {
         if (-not $NoLaunchBrowser) {
             Write-Host ("[+] Interactive Report Server running at {0}" -f $prefix) -ForegroundColor Green
@@ -6598,6 +7280,14 @@ function Start-ReportHttpServer {
                 $batDrainBg = $null
                 $batDrainAsync = $null
                 $batDrainRunspace = $null
+            }
+            if ($thermalBg -and $thermalAsync -and $thermalAsync.IsCompleted) {
+                try { $thermalBg.EndInvoke($thermalAsync) | Out-Null } catch {}
+                try { $thermalBg.Dispose() } catch {}
+                try { $thermalRunspace.Close(); $thermalRunspace.Dispose() } catch {}
+                $thermalBg = $null
+                $thermalAsync = $null
+                $thermalRunspace = $null
             }
             try {
                 if (-not [Console]::IsInputRedirected -and [Console]::KeyAvailable) {
@@ -6778,17 +7468,81 @@ function Start-ReportHttpServer {
                 } elseif ($method -eq 'POST' -and $path -eq '/api/battery-test/stop') {
                     $batDrainState.CancelRequested = $true
                     Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
+                } elseif ($method -eq 'GET' -and $path -eq '/api/thermal-test/status') {
+                    $tSnap = [PSCustomObject]@{
+                        Running          = [bool]$thermalState.Running
+                        State            = [string]$thermalState.State
+                        TargetSeconds    = [int]$thermalState.TargetSeconds
+                        ElapsedSeconds   = [int]$thermalState.ElapsedSeconds
+                        RemainingSeconds = [int]$thermalState.RemainingSeconds
+                        IdleTempC        = $thermalState.IdleTempC
+                        CurrentSample    = $thermalState.CurrentSample
+                        Summary          = $thermalState.Summary
+                        Samples          = @($thermalState.Samples.ToArray())
+                    } | ConvertTo-Json -Depth 6 -Compress
+                    Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body $tSnap
+                } elseif ($method -eq 'POST' -and $path -eq '/api/thermal-test/start') {
+                    if ($thermalState.Running) {
+                        Send-HttpResponse -Context $ctx -StatusCode 409 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"A thermal stress test is already running."}'
+                        continue
+                    }
+                    $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                    $body = $sr.ReadToEnd()
+                    $sr.Dispose()
+                    $reqObj = $null
+                    try { $reqObj = $body | ConvertFrom-Json } catch {}
+                    if ($null -eq $reqObj) {
+                        Send-HttpResponse -Context $ctx -StatusCode 400 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"Invalid JSON payload"}'
+                        continue
+                    }
+                    $tSecs = if ($null -ne $reqObj.seconds) { [int]$reqObj.seconds } else { 60 }
+                    if ($tSecs -lt 10 -or $tSecs -gt 600) {
+                        Send-HttpResponse -Context $ctx -StatusCode 400 -ContentType 'application/json; charset=utf-8' -Body '{"ok":false,"error":"Invalid thermal soak duration (seconds must be 10..600)."}'
+                        continue
+                    }
+
+                    $nvP = if ($ReportData.Gpu -and $ReportData.Gpu.NvidiaSmiPath) { [string]$ReportData.Gpu.NvidiaSmiPath } else { '' }
+                    $thermalState.Running = $true
+                    $thermalState.State = 'Starting'
+                    $thermalState.CancelRequested = $false
+
+                    $issT = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+                    foreach ($fnName in @('Invoke-SafeCim','Get-CpuTempCelsius','Get-NvidiaTelemetryQuick','Get-BatteryLiveSample','Set-BatteryTestKeepAwake','Get-ThermalSoakSample','Measure-ThermalSoakSummary','Invoke-HeavyThermalStressTest')) {
+                        $fnDef = (Get-Command -Name $fnName -ErrorAction Stop).Definition
+                        $issT.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fnName, $fnDef)))
+                    }
+                    $thermalRunspace = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($issT)
+                    $thermalRunspace.Open()
+                    $thermalBg = [PowerShell]::Create()
+                    $thermalBg.Runspace = $thermalRunspace
+                    [void]$thermalBg.AddScript({
+                        param($Secs, $NvPath, $SharedState)
+                        Invoke-HeavyThermalStressTest -Seconds $Secs -NvidiaSmiPath $NvPath -ProgressState $SharedState | Out-Null
+                    }).AddArgument($tSecs).AddArgument($nvP).AddArgument($thermalState)
+                    $thermalAsync = $thermalBg.BeginInvoke()
+
+                    Send-HttpResponse -Context $ctx -StatusCode 202 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
+                } elseif ($method -eq 'POST' -and $path -eq '/api/thermal-test/stop') {
+                    $thermalState.CancelRequested = $true
+                    Send-HttpResponse -Context $ctx -StatusCode 200 -ContentType 'application/json; charset=utf-8' -Body '{"ok":true}'
                 } elseif ($method -eq 'POST' -and $path -eq '/api/save') {
                     $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
                     $body = $sr.ReadToEnd()
                     $sr.Dispose()
                     if ([string]::IsNullOrWhiteSpace($body)) { $body = '{}' }
                     $currentManualJson = $body
+                    $reScore = $false
                     if ($null -ne $batDrainState.Summary) {
                         $ReportData | Add-Member -NotePropertyName BatteryDrain -NotePropertyValue $batDrainState.Summary -Force
                         $ReportData | Add-Member -NotePropertyName BatteryDrainSamples -NotePropertyValue @($batDrainState.Samples.ToArray()) -Force
-                        $ReportData.Scoring = Get-BuyerVerdict -ReportData $ReportData
+                        $reScore = $true
                     }
+                    if ($null -ne $thermalState.Summary) {
+                        $ReportData | Add-Member -NotePropertyName ThermalSoak -NotePropertyValue $thermalState.Summary -Force
+                        $ReportData | Add-Member -NotePropertyName ThermalSoakSamples -NotePropertyValue @($thermalState.Samples.ToArray()) -Force
+                        $reScore = $true
+                    }
+                    if ($reScore) { $ReportData.Scoring = Get-BuyerVerdict -ReportData $ReportData }
                     $offlineHtml = Build-ReportHtml -ReportData $ReportData -ManualStateJson $currentManualJson -ServerMode $false
                     Write-AtomicTextFile -Path $ReportPath -Content $offlineHtml
                     $ack = (@{ ok = $true; path = $ReportPath } | ConvertTo-Json -Compress)
@@ -6837,6 +7591,14 @@ function Start-ReportHttpServer {
         if ($batDrainRunspace) {
             try { $batDrainRunspace.Close(); $batDrainRunspace.Dispose() } catch {}
         }
+        if ($thermalBg) {
+            $thermalState.CancelRequested = $true
+            try { $thermalBg.Stop() } catch {}
+            try { $thermalBg.Dispose() } catch {}
+        }
+        if ($thermalRunspace) {
+            try { $thermalRunspace.Close(); $thermalRunspace.Dispose() } catch {}
+        }
         try { if ($listener.IsListening) { $listener.Stop() } } catch {}
         try { $listener.Close() } catch {}
     }
@@ -6867,6 +7629,8 @@ function Invoke-LaptopInspect {
             $DryRun -or
             $BatteryTestOnly -or
             ($BatteryTestMinutes -ne 0) -or
+            $ThermalStressOnly -or
+            ($ThermalSoakSeconds -gt 0) -or
             -not [string]::IsNullOrWhiteSpace($InstallPreset) -or
             ($InstallApps -and $InstallApps.Count -gt 0) -or
             ($PSBoundParameters.ContainsKey('StressSeconds'))
@@ -6891,6 +7655,9 @@ function Invoke-LaptopInspect {
                     }
                     'BatteryTui' {
                         Invoke-TuiBatteryDrainMenu
+                    }
+                    'ThermalTui' {
+                        Invoke-TuiThermalStressMenu
                     }
                     'FullAudit' {
                         break
@@ -6935,9 +7702,27 @@ function Invoke-LaptopInspect {
             -BatMinutesFlag $BatteryTestMinutes `
             -BatModeFlag $BatteryTestMode `
             -BatCutoffFlag $BatteryCutoffPct `
-            -BatOnlyFlag:$BatteryTestOnly
+            -BatOnlyFlag:$BatteryTestOnly `
+            -ThermalSecFlag $ThermalSoakSeconds `
+            -ThermalOnlyFlag:$ThermalStressOnly
         if ($elevatedStarted) {
             Write-Host "  [+] Elevated session started in new window. Exiting non-admin parent." -ForegroundColor Green
+            return
+        }
+
+        if ($ThermalStressOnly) {
+            $tSecs = if ($ThermalSoakSeconds -ge 10) { $ThermalSoakSeconds } else { 60 }
+            Show-TuiHeader -IsAdmin $isAdmin -Subtitle ("Heavy Thermal Stress Test ({0}s All-Core CPU+RAM Soak)" -f $tSecs)
+            $tSum = Invoke-HeavyThermalStressTest -Seconds $tSecs -ConsoleLive
+            Write-Host ""
+            Write-Host "  === Heavy Thermal Soak Summary ===" -ForegroundColor Cyan
+            Write-Host ("  Status       : {0} ({1})" -f $tSum.Status, $tSum.StopReason)
+            Write-Host ("  Verification : {0} | Elapsed: {1}s ({2} samples)" -f $(if ($tSum.VerificationPassed) { 'PASS' } else { 'FAIL' }), $tSum.ElapsedSeconds, $tSum.SampleCount)
+            Write-Host ("  CPU Temps    : Idle {0} -> Peak {1} | Steady: {2}" -f $(if ($null -ne $tSum.IdleTempC) { "$($tSum.IdleTempC)C" } else { 'N/A' }), $(if ($null -ne $tSum.PeakTempC) { "$($tSum.PeakTempC)C" } else { 'N/A' }), $(if ($null -ne $tSum.SteadyStateTempC) { "$($tSum.SteadyStateTempC)C" } else { 'N/A' }))
+            Write-Host ("  CPU Clock %  : Peak {0}% -> Steady {1}% (Drop {2}%)" -f $(if ($null -ne $tSum.PeakClockPerfPct) { $tSum.PeakClockPerfPct } else { 'N/A' }), $(if ($null -ne $tSum.SteadyClockPerfPct) { $tSum.SteadyClockPerfPct } else { 'N/A' }), $tSum.ClockDropPct)
+            if ($tSum.ThrottlingDetected) {
+                Write-Host ("  [!] THROTTLING: {0}" -f $tSum.ThrottleReason) -ForegroundColor Yellow
+            }
             return
         }
 
@@ -7047,6 +7832,13 @@ function Invoke-LaptopInspect {
             $batDrainResult = Invoke-TimedBatteryDrainTest -Minutes $BatteryTestMinutes -CutoffPct $BatteryCutoffPct -LoadMode $BatteryTestMode -ConsoleLive
         }
 
+        $thermalSoakResult = $null
+        if ($ThermalSoakSeconds -ge 10) {
+            Write-Host ""
+            Write-Host ("  [+] Running Heavy Thermal Stress Soak ({0}s)..." -f $ThermalSoakSeconds) -ForegroundColor Cyan
+            $thermalSoakResult = Invoke-HeavyThermalStressTest -Seconds $ThermalSoakSeconds -NvidiaSmiPath $nvPath -ConsoleLive
+        }
+
         $reportObj = [PSCustomObject]@{
             Meta = [PSCustomObject]@{
                 ToolName        = $script:ToolName
@@ -7067,6 +7859,7 @@ function Invoke-LaptopInspect {
             Battery              = $batInfo
             PreviousBatteryCrash = $prevBatCrash
             BatteryDrain         = $batDrainResult
+            ThermalSoak          = $thermalSoakResult
             Peripherals          = $periphInfo
             InitialPorts         = $portSnap
             Installer            = [PSCustomObject]@{

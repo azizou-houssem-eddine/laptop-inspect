@@ -322,6 +322,17 @@ try {
                 }
                 $badCode | Should Be 400
 
+                $tSt = Invoke-RestMethod -Uri "$baseUrl/api/thermal-test/status" -Method Get -TimeoutSec 5
+                $tSt.State | Should Be 'Idle'
+
+                $badTherm = 0
+                try {
+                    Invoke-RestMethod -Uri "$baseUrl/api/thermal-test/start" -Method Post -ContentType 'application/json' -Body '{"seconds":5}' -TimeoutSec 5 | Out-Null
+                } catch {
+                    if ($_.Exception.Response) { $badTherm = [int]$_.Exception.Response.StatusCode }
+                }
+                $badTherm | Should Be 400
+
                 Invoke-RestMethod -Uri "$baseUrl/api/shutdown" -Method Post -TimeoutSec 5 | Out-Null
                 [void]$async.AsyncWaitHandle.WaitOne(5000)
                 $ps.EndInvoke($async) | Out-Null
@@ -614,6 +625,47 @@ try {
             $v = Get-BuyerVerdict -ReportData $d
             $v.Verdict | Should Be 'BUY'
             $v.Score | Should Be 100
+        }
+    }
+
+    Describe 'Heavy Thermal Stress & Telemetry Soak (20-system-cpu.ps1)' {
+        It 'Computes clean PASS summary with steady temps and stable clocks' {
+            $samples = @(
+                [PSCustomObject]@{ ElapsedSec = 0;  CpuTempC = 65; GpuTempC = 55; GpuPowerW = 45; ClockPerfPct = 115 },
+                [PSCustomObject]@{ ElapsedSec = 30; CpuTempC = 80; GpuTempC = 68; GpuPowerW = 60; ClockPerfPct = 110 },
+                [PSCustomObject]@{ ElapsedSec = 60; CpuTempC = 82; GpuTempC = 70; GpuPowerW = 60; ClockPerfPct = 108 }
+            )
+            $sum = Measure-ThermalSoakSummary -Samples $samples -IdleTempC 48 -VerificationPassed $true
+            $sum.Status | Should Be 'PASS'
+            $sum.PeakTempC | Should Be 82
+            $sum.SteadyStateTempC | Should Be 82
+            $sum.TempRiseC | Should Be 34
+            $sum.ThrottlingDetected | Should Be $false
+            $sum.PeakGpuTempC | Should Be 70
+        }
+
+        It 'Detects sustained thermal throttling and severe clock drop and scores CAUTION' {
+            $samples = @(
+                [PSCustomObject]@{ ElapsedSec = 0;  CpuTempC = 85; GpuTempC = $null; GpuPowerW = $null; ClockPerfPct = 115 },
+                [PSCustomObject]@{ ElapsedSec = 30; CpuTempC = 96; GpuTempC = $null; GpuPowerW = $null; ClockPerfPct = 78 },
+                [PSCustomObject]@{ ElapsedSec = 60; CpuTempC = 97; GpuTempC = $null; GpuPowerW = $null; ClockPerfPct = 74 }
+            )
+            $sum = Measure-ThermalSoakSummary -Samples $samples -IdleTempC 50 -VerificationPassed $true
+            $sum.Status | Should Be 'WARN'
+            $sum.ThrottlingDetected | Should Be $true
+            ($sum.ClockDropPct -ge 25.0) | Should Be $true
+
+            $v = Get-BuyerVerdict -ReportData ([PSCustomObject]@{ System = $null; ThermalSoak = $sum })
+            $v.Verdict | Should Be 'CAUTION'
+            $v.Score | Should Be 85
+        }
+
+        It 'Scores calculation failure under thermal soak as DO NOT BUY' {
+            $sum = Measure-ThermalSoakSummary -Samples @([PSCustomObject]@{ ElapsedSec = 10; CpuTempC = 88; GpuTempC = $null; GpuPowerW = $null; ClockPerfPct = 100 }) -IdleTempC 45 -VerificationPassed $false
+            $sum.Status | Should Be 'FAIL'
+            $v = Get-BuyerVerdict -ReportData ([PSCustomObject]@{ System = $null; ThermalSoak = $sum })
+            $v.Verdict | Should Be 'DO NOT BUY'
+            ($v.CriticalFlags -join ' ') | Should Match 'heavy thermal soak'
         }
     }
 } finally {
