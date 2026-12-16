@@ -37,7 +37,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.4.0'
+$script:ToolVersion = '1.4.1'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -491,6 +491,7 @@ input[type="text"], input[type="number"], select, textarea {
 .log-box {
   background: #0b1220; color: #d1fae5; font-family: Consolas, monospace; font-size: 12px;
   padding: 10px; border-radius: 7px; max-height: 180px; overflow-y: auto; border: 1px solid var(--border);
+  white-space: pre-wrap; word-break: break-word;
 }
 .inst-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 12px; }
 @media (max-width: 960px) { .inst-grid { grid-template-columns: 1fr 1fr; } }
@@ -5945,41 +5946,86 @@ function Get-WingetInfo {
 }
 
 function Ensure-WingetReady {
-    param([switch]$AutoBootstrap)
+    param(
+        [switch]$AutoBootstrap,
+        [scriptblock]$LogCallback = $null
+    )
 
     $info = Get-WingetInfo
     if (($info.Available -and $info.SupportsDisableInteractivity) -or -not $AutoBootstrap) { return $info }
 
-    $tmpBundle = Join-Path $env:TEMP ("Microsoft.DesktopAppInstaller_{0}.msixbundle" -f $PID)
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
-        $downloaded = $false
-        try {
-            Invoke-WebRequest -Uri 'https://aka.ms/getwinget' -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
-            if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
-        } catch {
-            $downloaded = $false
-        }
-        if (-not $downloaded) {
-            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 15 -ErrorAction Stop
-            $asset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
-            if ($asset -and $asset.browser_download_url) {
-                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpBundle -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
-                if (Test-Path -LiteralPath $tmpBundle) { $downloaded = $true }
-            }
-        }
-        if ($downloaded) {
-            Add-AppxPackage -Path $tmpBundle -ErrorAction Stop
-        }
-    } catch {
-        # Best-effort silent bootstrap / update
-    } finally {
-        if (Test-Path -LiteralPath $tmpBundle) {
-            Remove-Item -LiteralPath $tmpBundle -Force -ErrorAction SilentlyContinue
-        }
+    $emit = {
+        param([string]$m)
+        if ($LogCallback) { & $LogCallback $m }
     }
 
-    return (Get-WingetInfo)
+    $tmpBundle = Join-Path $env:TEMP ("Microsoft.DesktopAppInstaller_{0}.msixbundle" -f $PID)
+    $tmpDepZip = Join-Path $env:TEMP ("DesktopAppInstaller_Deps_{0}.zip" -f $PID)
+    $tmpDepDir = Join-Path $env:TEMP ("DesktopAppInstaller_Deps_{0}" -f $PID)
+    $prevProg = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
+        $bundleUrl = 'https://aka.ms/getwinget'
+        $depsUrl = ''
+        try {
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 20 -ErrorAction Stop
+            $bAsset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
+            if ($bAsset -and $bAsset.browser_download_url) { $bundleUrl = [string]$bAsset.browser_download_url }
+            $dAsset = $rel.assets | Where-Object { $_.name -match 'Dependencies\.zip$' } | Select-Object -First 1
+            if ($dAsset -and $dAsset.browser_download_url) { $depsUrl = [string]$dAsset.browser_download_url }
+        } catch {}
+
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'LaptopInspect')
+        try {
+            & $emit 'Downloading latest App Installer (.msixbundle)...'
+            $wc.DownloadFile($bundleUrl, $tmpBundle)
+
+            $depPaths = @()
+            if (-not [string]::IsNullOrWhiteSpace($depsUrl)) {
+                try {
+                    & $emit 'Downloading App Installer dependencies (VCLibs / UI.Xaml)...'
+                    $wc.DownloadFile($depsUrl, $tmpDepZip)
+                    Expand-Archive -LiteralPath $tmpDepZip -DestinationPath $tmpDepDir -Force -ErrorAction Stop
+                    $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { 'arm64' } elseif ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
+                    $archDir = Join-Path $tmpDepDir $arch
+                    $searchRoot = if (Test-Path -LiteralPath $archDir) { $archDir } else { $tmpDepDir }
+                    $depPaths = @(Get-ChildItem -LiteralPath $searchRoot -Recurse -Include '*.appx', '*.msix' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+                } catch {
+                    & $emit ("Warning: dependency bundle skipped ({0})" -f $_.Exception.Message)
+                }
+            }
+        } finally {
+            $wc.Dispose()
+        }
+
+        if (Test-Path -LiteralPath $tmpBundle) {
+            & $emit ("Installing App Installer ({0} dependency package(s))..." -f $depPaths.Count)
+            if ($depPaths.Count -gt 0) {
+                Add-AppxPackage -Path $tmpBundle -DependencyPath $depPaths -ForceApplicationShutdown -ErrorAction Stop
+            } else {
+                Add-AppxPackage -Path $tmpBundle -ForceApplicationShutdown -ErrorAction Stop
+            }
+        }
+    } catch {
+        & $emit ("Winget update error: {0}" -f $_.Exception.Message)
+    } finally {
+        $ProgressPreference = $prevProg
+        if (Test-Path -LiteralPath $tmpBundle) { Remove-Item -LiteralPath $tmpBundle -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tmpDepZip) { Remove-Item -LiteralPath $tmpDepZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $tmpDepDir) { Remove-Item -LiteralPath $tmpDepDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    $post = Get-WingetInfo
+    if ($post.Available -and ($post.Version -ne $info.Version)) {
+        try {
+            & $emit 'Refreshing Winget package sources...'
+            & $post.Path source reset --force 2>$null | Out-Null
+            & $post.Path source update 2>$null | Out-Null
+        } catch {}
+    }
+    return $post
 }
 
 function Build-WingetInstallArgs {
@@ -6037,6 +6083,8 @@ function ConvertTo-WingetInstallResult {
         return [PSCustomObject]@{ Success = $true; Status = 'Already Installed'; Detail = 'Latest version already installed'; ExitCode = $ExitCode }
     } elseif ($ExitCode -eq 3010 -or $ExitCode -eq -1978335226) {
         return [PSCustomObject]@{ Success = $true; Status = 'Installed (Reboot Needed)'; Detail = $detail; ExitCode = $ExitCode }
+    } elseif ($ExitCode -eq -1073741819) {
+        return [PSCustomObject]@{ Success = $false; Status = 'Failed (Winget Crash 0xC0000005)'; Detail = 'Outdated Winget crashed; update App Installer from Microsoft Store or retry online'; ExitCode = $ExitCode }
     } else {
         return [PSCustomObject]@{ Success = $false; Status = ("Failed (Exit {0})" -f $ExitCode); Detail = $detail; ExitCode = $ExitCode }
     }
@@ -6068,7 +6116,7 @@ function Invoke-SilentAppInstallBatch {
         } elseif (-not $preWg.SupportsDisableInteractivity) {
             & $addLog ("Winget {0} is outdated (< v1.4); updating Winget first to enable --disable-interactivity..." -f $preWg.Version)
         }
-        $postWg = Ensure-WingetReady -AutoBootstrap
+        $postWg = Ensure-WingetReady -AutoBootstrap -LogCallback $addLog
         if ($postWg.Available -and ($postWg.Version -ne $preWg.Version)) {
             & $addLog ("Winget updated to {0}." -f $postWg.Version)
         } elseif ($postWg.Available -and -not $postWg.SupportsDisableInteractivity) {
