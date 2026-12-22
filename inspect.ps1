@@ -37,7 +37,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:SelfSource = $MyInvocation.MyCommand.Definition
 $script:ToolName = 'LaptopInspect'
-$script:ToolVersion = '1.4.1'
+$script:ToolVersion = '1.4.2'
 $script:RepoUrl = 'https://github.com/azizou-houssem-eddine/laptop-inspect'
 $script:ScriptStartTime = Get-Date
 
@@ -5959,6 +5959,25 @@ function Ensure-WingetReady {
         if ($LogCallback) { & $LogCallback $m }
     }
 
+    $downloadUrl = {
+        param([string]$Url, [string]$Dest)
+        $curlPath = Join-Path $env:SystemRoot 'System32\curl.exe'
+        if (Test-Path -LiteralPath $curlPath) {
+            & $curlPath -fsSL --retry 2 --connect-timeout 15 -A 'LaptopInspect' -o $Dest $Url 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -gt 1024) {
+                return $true
+            }
+        }
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'LaptopInspect')
+        try {
+            $wc.DownloadFile($Url, $Dest)
+            return ((Test-Path -LiteralPath $Dest) -and (Get-Item -LiteralPath $Dest).Length -gt 1024)
+        } finally {
+            $wc.Dispose()
+        }
+    }
+
     $tmpBundle = Join-Path $env:TEMP ("Microsoft.DesktopAppInstaller_{0}.msixbundle" -f $PID)
     $tmpDepZip = Join-Path $env:TEMP ("DesktopAppInstaller_Deps_{0}.zip" -f $PID)
     $tmpDepDir = Join-Path $env:TEMP ("DesktopAppInstaller_Deps_{0}" -f $PID)
@@ -5966,38 +5985,48 @@ function Ensure-WingetReady {
     $ProgressPreference = 'SilentlyContinue'
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
-        $bundleUrl = 'https://aka.ms/getwinget'
+        $bundleUrls = @()
         $depsUrl = ''
         try {
             $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/microsoft/winget-cli/releases/latest' -Headers @{ 'User-Agent' = 'LaptopInspect' } -TimeoutSec 20 -ErrorAction Stop
             $bAsset = $rel.assets | Where-Object { $_.name -match '\.msixbundle$' } | Select-Object -First 1
-            if ($bAsset -and $bAsset.browser_download_url) { $bundleUrl = [string]$bAsset.browser_download_url }
+            if ($bAsset -and $bAsset.browser_download_url) { $bundleUrls += [string]$bAsset.browser_download_url }
             $dAsset = $rel.assets | Where-Object { $_.name -match 'Dependencies\.zip$' } | Select-Object -First 1
             if ($dAsset -and $dAsset.browser_download_url) { $depsUrl = [string]$dAsset.browser_download_url }
         } catch {}
+        $bundleUrls += 'https://aka.ms/getwinget'
 
-        $wc = New-Object System.Net.WebClient
-        $wc.Headers.Add('User-Agent', 'LaptopInspect')
-        try {
-            & $emit 'Downloading latest App Installer (.msixbundle)...'
-            $wc.DownloadFile($bundleUrl, $tmpBundle)
+        $gotBundle = $false
+        $lastErr = ''
+        foreach ($u in $bundleUrls) {
+            try {
+                & $emit ("Downloading latest App Installer from {0}..." -f ([Uri]$u).Host)
+                if (& $downloadUrl $u $tmpBundle) {
+                    $gotBundle = $true
+                    break
+                }
+            } catch {
+                $lastErr = $_.Exception.Message
+            }
+        }
+        if (-not $gotBundle) {
+            throw ("Could not download App Installer (.msixbundle): {0}" -f $lastErr)
+        }
 
-            $depPaths = @()
-            if (-not [string]::IsNullOrWhiteSpace($depsUrl)) {
-                try {
-                    & $emit 'Downloading App Installer dependencies (VCLibs / UI.Xaml)...'
-                    $wc.DownloadFile($depsUrl, $tmpDepZip)
+        $depPaths = @()
+        if (-not [string]::IsNullOrWhiteSpace($depsUrl)) {
+            try {
+                & $emit 'Downloading App Installer dependencies (VCLibs / UI.Xaml)...'
+                if (& $downloadUrl $depsUrl $tmpDepZip) {
                     Expand-Archive -LiteralPath $tmpDepZip -DestinationPath $tmpDepDir -Force -ErrorAction Stop
                     $arch = if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { 'arm64' } elseif ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
                     $archDir = Join-Path $tmpDepDir $arch
                     $searchRoot = if (Test-Path -LiteralPath $archDir) { $archDir } else { $tmpDepDir }
                     $depPaths = @(Get-ChildItem -LiteralPath $searchRoot -Recurse -Include '*.appx', '*.msix' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
-                } catch {
-                    & $emit ("Warning: dependency bundle skipped ({0})" -f $_.Exception.Message)
                 }
+            } catch {
+                & $emit ("Warning: dependency bundle skipped ({0})" -f $_.Exception.Message)
             }
-        } finally {
-            $wc.Dispose()
         }
 
         if (Test-Path -LiteralPath $tmpBundle) {
@@ -6106,6 +6135,25 @@ function Invoke-SilentAppInstallBatch {
         if ($ConsoleOutput) { Write-Host ("    {0}" -f $line) -ForegroundColor Gray }
     }
 
+    if (-not $DryRun) {
+        $dnsOk = $false
+        foreach ($h in @('aka.ms', 'github.com')) {
+            try {
+                $addrs = [System.Net.Dns]::GetHostAddresses($h)
+                if ($addrs -and $addrs.Count -gt 0) { $dnsOk = $true; break }
+            } catch {}
+        }
+        if (-not $dnsOk) {
+            & $addLog 'ERROR: No internet connection or DNS failed (cannot resolve aka.ms / github.com). Connect to Wi-Fi/Ethernet and retry.'
+            if ($ProgressState) {
+                $ProgressState.Running = $false
+                $ProgressState.State = 'Failed'
+                $ProgressState.CurrentApp = ''
+            }
+            return @()
+        }
+    }
+
     $winget = if ($DryRun) {
         $wi = Get-WingetInfo
         if (-not $wi.Available) { [PSCustomObject]@{ Available = $true; Path = 'winget.exe'; Version = 'DryRun'; SupportsDisableInteractivity = $true } } else { $wi }
@@ -6179,6 +6227,7 @@ function Invoke-SilentAppInstallBatch {
 
     $idx = 0
     $canceled = $false
+    $consecutiveCrashes = 0
     foreach ($j in $jobs) {
         if ($ProgressState -and $ProgressState.CancelRequested) {
             $canceled = $true
@@ -6225,9 +6274,14 @@ function Invoke-SilentAppInstallBatch {
                 Detail   = $parsed.Detail
                 ExitCode = $parsed.ExitCode
             }
+            if ($exitCode -eq -1073741819) { $consecutiveCrashes++ } else { $consecutiveCrashes = 0 }
         }
         $results += $r
         if ($ProgressState) { [void]$ProgressState.Results.Add($r) }
+        if ($consecutiveCrashes -ge 2 -and -not $useDisableInteractivity) {
+            & $addLog ("Stopping queue early: Winget {0} keeps crashing (0xC0000005). Update App Installer via Microsoft Store and retry." -f $winget.Version)
+            break
+        }
     }
 
     if ($ProgressState) {
